@@ -2,7 +2,7 @@ import Foundation
 import UIKit
 import WebKit
 
-enum ScrapeError: LocalizedError {
+enum ScrapeError: LocalizedError, Equatable {
     case badURL
     case blocked
     case http(Int)
