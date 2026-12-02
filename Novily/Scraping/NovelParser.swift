@@ -2,20 +2,95 @@ import Foundation
 import SwiftSoup
 
 enum NovelParser {
-    private static let strictPattern = "(chapter|chap\\b|episode|ch[-_ ]?\\d|فصل|الفصل|حلقة|الحلقة|الفصول)"
+    static let chapterWord = "(chapter|chap\\b|episode|\\bch[-_ .]?\\d|فصل|حلقة)"
+    // Volume links start with a volume word ("Volume 2", "المجلد 2", "الجزء 3").
+    static let volumeStart = "^\\s*(ال)?(volume|vol\\b|book\\b|part\\b|arc\\b|مجلد|كتاب|جزء)"
+
+    private struct Entry {
+        let url: String
+        let path: String
+        let depth: Int
+        let title: String
+    }
+
+    // MARK: - Public
 
     static func parse(html: String, url: URL) throws -> NovelInfo {
         let doc = try SwiftSoup.parse(html, url.absoluteString)
-        let rule = SiteRules.rule(for: url)
+        let meta = metadata(doc, url)
+        var chapters = chapterLinks(doc: doc, page: url, scope: normalizedPath(url.path))
+        if chapters.isEmpty {
+            chapters = clusterFallback(doc: doc, page: url)
+        }
+        return NovelInfo(sourceURL: url.absoluteString,
+                         title: meta.title,
+                         synopsis: meta.synopsis,
+                         author: meta.author,
+                         coverURL: meta.cover,
+                         chapters: chapters)
+    }
 
-        // Title
+    /// Chapter links living under the given page's own path.
+    static func chapters(html: String, url: URL) -> [ChapterLink] {
+        guard let doc = try? SwiftSoup.parse(html, url.absoluteString) else { return [] }
+        return chapterLinks(doc: doc, page: url, scope: normalizedPath(url.path))
+    }
+
+    /// Links to volume / book sub-pages that live under the given page's own path.
+    static func volumes(html: String, url: URL) -> [ChapterLink] {
+        guard let doc = try? SwiftSoup.parse(html, url.absoluteString) else { return [] }
+        let all = entries(doc: doc, page: url, scope: normalizedPath(url.path))
+        let groups = Dictionary(grouping: all, by: { $0.depth })
+        var best: [Entry] = []
+        for depth in groups.keys.sorted() {
+            let group = groups[depth] ?? []
+            let vols = group.filter { ParseHelpers.matches($0.title, volumeStart) }
+            if vols.count >= 2,
+               Double(vols.count) / Double(group.count) >= 0.6,
+               vols.count > best.count {
+                best = vols
+            }
+        }
+        return orderLinks(best.map { ChapterLink(url: $0.url, title: $0.title) })
+    }
+
+    /// Sorts by chapter number when numbering is consistent; otherwise keeps page order
+    /// (reversed when the page lists newest first).
+    static func orderLinks(_ links: [ChapterLink]) -> [ChapterLink] {
+        guard links.count > 1 else { return links }
+        let numbers: [Int?] = links.map { ParseHelpers.chapterNumber(title: $0.title, url: $0.url) }
+
+        if numbers.allSatisfy({ $0 != nil }) {
+            let nums = numbers.map { $0! }
+            if Set(nums).count * 100 >= nums.count * 95 {
+                let order = nums.indices.sorted { nums[$0] != nums[$1] ? nums[$0] < nums[$1] : $0 < $1 }
+                return order.map { links[$0] }
+            }
+        }
+
+        var asc = 0
+        var desc = 0
+        for i in 1..<links.count {
+            if let a = numbers[i - 1], let b = numbers[i] {
+                if b > a { asc += 1 } else if b < a { desc += 1 }
+            }
+        }
+        return desc > asc ? Array(links.reversed()) : links
+    }
+
+    static func normalizedPath(_ path: String) -> String {
+        path.hasSuffix("/") ? path : path + "/"
+    }
+
+    // MARK: - Metadata
+
+    private static func metadata(_ doc: Document, _ url: URL) -> (title: String, synopsis: String, author: String, cover: String) {
         var title = ParseHelpers.meta(doc, ["og:title", "twitter:title"])
         if title.isEmpty { title = ParseHelpers.text(doc, "h1") }
         if title.isEmpty { title = ParseHelpers.clean((try? doc.title()) ?? "") }
         title = ParseHelpers.stripSiteSuffix(title)
         if title.isEmpty { title = url.host ?? "Untitled" }
 
-        // Synopsis: take the longest of meta description and common in-page blocks.
         var synopsis = ParseHelpers.meta(doc, ["og:description", "description", "twitter:description"])
         let synopsisSelectors = [
             ".summary__content", ".description-summary", ".novel-summary", ".synopsis",
@@ -27,70 +102,102 @@ enum NovelParser {
         }
         if synopsis.count > 2000 { synopsis = String(synopsis.prefix(2000)) }
 
-        // Author
         var author = ParseHelpers.meta(doc, ["book:author", "author", "article:author"])
         if author.isEmpty { author = ParseHelpers.text(doc, ".author a, .author-content a, [itemprop=author]") }
         if author.hasPrefix("http") { author = "" }
 
-        // Cover
         var cover = ParseHelpers.meta(doc, ["og:image", "twitter:image"])
         if cover.isEmpty {
             let coverSelectors = [".summary_image img", ".book-img img", ".novel-cover img", "[class*=cover] img", "img[itemprop=image]"]
             for selector in coverSelectors {
                 if let img = try? doc.select(selector).first() {
-                    let src = ((try? img.attr("data-src")) ?? "").isEmpty
-                        ? ((try? img.attr("src")) ?? "")
-                        : ((try? img.attr("data-src")) ?? "")
+                    let lazy = (try? img.attr("data-src")) ?? ""
+                    let src = lazy.isEmpty ? ((try? img.attr("src")) ?? "") : lazy
                     if !src.isEmpty { cover = src; break }
                 }
             }
         }
         cover = ParseHelpers.absolute(cover, base: url)
-
-        let chapters = findChapters(doc: doc, novelURL: url, rule: rule)
-
-        return NovelInfo(sourceURL: url.absoluteString,
-                         title: title,
-                         synopsis: synopsis,
-                         author: author,
-                         coverURL: cover,
-                         chapters: chapters)
+        return (title, synopsis, author, cover)
     }
 
-    // MARK: - Chapter list
+    // MARK: - Chapter links
 
-    private static func findChapters(doc: Document, novelURL: URL, rule: SiteRule?) -> [ChapterLink] {
-        var anchors: [Element] = []
-        if let selector = rule?.chapterListSelector, let found = try? doc.select(selector).array(), found.count >= 2 {
-            anchors = found
-        } else {
-            anchors = (try? doc.select("a[href]").array()) ?? []
-        }
+    private static func entries(doc: Document, page: URL, scope: String) -> [Entry] {
+        guard let anchors = try? doc.select("a[href]").array() else { return [] }
+        let host = page.host?.lowercased()
+        let skipExtensions: Set<String> = ["jpg", "jpeg", "png", "gif", "webp", "css", "js", "xml", "pdf", "svg"]
+        var seen = Set<String>()
+        var out: [Entry] = []
 
-        // Strategy 1: links living under the novel's own URL (very common layout).
-        let novelPath = normalizedPath(novelURL.path)
-        let host = novelURL.host?.lowercased()
-        var underNovel: [Element] = []
         for a in anchors {
-            guard let href = try? a.absUrl("href"), let u = URL(string: href),
-                  u.host?.lowercased() == host, !href.contains("#") else { continue }
+            guard let abs = try? a.absUrl("href"), !abs.isEmpty,
+                  let u = URL(string: abs),
+                  u.host?.lowercased() == host,
+                  u.scheme?.hasPrefix("http") == true,
+                  u.query == nil else { continue }
             let path = normalizedPath(u.path)
-            guard path != novelPath, path.hasPrefix(novelPath) else { continue }
-            underNovel.append(a)
-        }
-        if underNovel.count >= 2 {
-            return toLinks(underNovel, base: novelURL)
-        }
+            guard path != scope, path.hasPrefix(scope) else { continue }
+            if skipExtensions.contains(u.pathExtension.lowercased()) { continue }
 
-        // Strategy 2: the densest cluster of chapter-looking links.
-        let strict = anchors.filter { a in
-            let href = ((try? a.absUrl("href")) ?? "").lowercased()
-            let text = ((try? a.text()) ?? "").lowercased()
-            return !href.contains("#")
-                && (text.range(of: strictPattern, options: .regularExpression) != nil
-                    || href.range(of: strictPattern, options: .regularExpression) != nil)
+            var comps = URLComponents(url: u, resolvingAgainstBaseURL: false)
+            comps?.fragment = nil
+            let key = comps?.url?.absoluteString ?? abs
+            if !seen.insert(key).inserted { continue }
+
+            let depth = path.split(separator: "/").count
+            out.append(Entry(url: key, path: path, depth: depth, title: titleOf(a, url: key)))
         }
-        guard strict.count >= 2 else { return toLinks(strict, base: novelURL) }
+        return out
+    }
+
+    private static func titleOf(_ a: Element, url: String) -> String {
+        var t = ParseHelpers.clean((try? a.text()) ?? "")
+        if t.isEmpty { t = ParseHelpers.clean((try? a.attr("title")) ?? "") }
+        if t.isEmpty, let last = URL(string: url)?.pathComponents.last(where: { $0 != "/" }) {
+            t = (last.removingPercentEncoding ?? last).replacingOccurrences(of: "-", with: " ")
+        }
+        return t
+    }
+
+    private static func chapterLinks(doc: Document, page: URL, scope: String) -> [ChapterLink] {
+        let all = entries(doc: doc, page: page, scope: scope)
+        guard !all.isEmpty else { return [] }
+
+        // Chapters share one URL depth; volume links, tags and pagination sit at other depths.
+        let groups = Dictionary(grouping: all, by: { $0.depth })
+        var best: [Entry] = []
+        var bestScore = 0.0
+        for depth in groups.keys.sorted() {
+            let group = groups[depth] ?? []
+            let chapterish = group.filter {
+                ParseHelpers.matches($0.title, chapterWord) || ParseHelpers.matches($0.path, chapterWord)
+            }.count
+            let volumeish = group.filter { ParseHelpers.matches($0.title, volumeStart) }.count
+            let chapterFraction = Double(chapterish) / Double(group.count)
+            let volumeFraction = Double(volumeish) / Double(group.count)
+            var score = Double(group.count) * (1 + 3 * chapterFraction)
+            if volumeFraction > 0.6 { score *= 0.1 }
+            if score > bestScore {
+                bestScore = score
+                best = group
+            }
+        }
+        guard best.count >= 2 else { return [] }
+        return orderLinks(best.map { ChapterLink(url: $0.url, title: $0.title) })
+    }
+
+    /// For sites whose chapters aren't under the novel's URL: the densest cluster of chapter-looking links.
+    private static func clusterFallback(doc: Document, page: URL) -> [ChapterLink] {
+        guard let anchors = try? doc.select("a[href]").array() else { return [] }
+        let host = page.host?.lowercased()
+        let strict = anchors.filter { a in
+            guard let href = try? a.absUrl("href"), let u = URL(string: href),
+                  u.host?.lowercased() == host, u.fragment == nil, u.query == nil else { return false }
+            let text = (try? a.text()) ?? ""
+            return ParseHelpers.matches(text, chapterWord) || ParseHelpers.matches(u.path, chapterWord)
+        }
+        guard strict.count >= 5 else { return [] }
 
         var counts: [ObjectIdentifier: Int] = [:]
         for a in strict {
@@ -115,39 +222,14 @@ enum NovelParser {
                 depth += 1
             }
         }
-        if let best = groups.values.max(by: { $0.count < $1.count }) {
-            return toLinks(best, base: novelURL)
-        }
-        return toLinks(strict, base: novelURL)
-    }
+        guard let bestGroup = groups.values.max(by: { $0.count < $1.count }) else { return [] }
 
-    private static func normalizedPath(_ path: String) -> String {
-        path.hasSuffix("/") ? path : path + "/"
-    }
-
-    private static func toLinks(_ anchors: [Element], base: URL) -> [ChapterLink] {
         var seen = Set<String>()
         var links: [ChapterLink] = []
-        for a in anchors {
-            guard let href = try? a.absUrl("href"), !href.isEmpty else { continue }
-            if seen.contains(href) { continue }
-            seen.insert(href)
-
-            var title = ParseHelpers.clean((try? a.text()) ?? "")
-            if title.isEmpty { title = ParseHelpers.clean((try? a.attr("title")) ?? "") }
-            if title.isEmpty, let last = URL(string: href)?.pathComponents.last(where: { $0 != "/" }) {
-                title = (last.removingPercentEncoding ?? last).replacingOccurrences(of: "-", with: " ")
-            }
-            links.append(ChapterLink(url: href, title: title))
+        for a in bestGroup {
+            guard let href = try? a.absUrl("href"), seen.insert(href).inserted else { continue }
+            links.append(ChapterLink(url: href, title: titleOf(a, url: href)))
         }
-
-        // Many sites list newest first; we always want oldest first.
-        if links.count > 1,
-           let first = ParseHelpers.firstNumber(in: links.first!.title),
-           let last = ParseHelpers.firstNumber(in: links.last!.title),
-           first > last {
-            links.reverse()
-        }
-        return links
+        return orderLinks(links)
     }
 }

@@ -74,9 +74,20 @@ struct NovelDetailView: View {
             ToolbarItem(placement: .topBarTrailing) {
                 Menu {
                     Button {
-                        Task { await refresh() }
+                        Task { await refresh(replace: false) }
                     } label: {
                         Label("Check for new chapters", systemImage: "arrow.clockwise")
+                    }
+                    Button {
+                        Task { await refresh(replace: true) }
+                    } label: {
+                        Label("Rebuild chapter list", systemImage: "list.number")
+                    }
+                    Button {
+                        UIPasteboard.general.string = debugInfo(chapters)
+                        message = "Debug info copied. Paste it to Claude."
+                    } label: {
+                        Label("Copy debug info", systemImage: "doc.on.clipboard")
                     }
                     Button(role: .destructive) {
                         for c in novel.chapters { c.content = nil }
@@ -135,25 +146,67 @@ struct NovelDetailView: View {
         return Array(chapters.filter { $0.index >= startIndex && $0.content == nil }.prefix(count))
     }
 
+    private func debugInfo(_ chapters: [Chapter]) -> String {
+        var lines = [
+            "Novel: \(novel.title)",
+            "Page: \(novel.url)",
+            "Chapters: \(chapters.count), downloaded: \(novel.downloadedCount)"
+        ]
+        let sample = Array(chapters.prefix(3)) + Array(chapters.suffix(3))
+        for c in sample {
+            lines.append("#\(c.index) \(c.title) | \(c.url)")
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    /// `replace: false` only adds chapters that are new. `replace: true` makes the site's
+    /// list authoritative: reorders everything and drops undownloaded chapters it no longer lists.
     @MainActor
-    private func refresh() async {
+    private func refresh(replace: Bool) async {
         guard let url = URL(string: novel.url) else { return }
         isRefreshing = true
         defer { isRefreshing = false }
         do {
             let info = try await Scraper.fetchNovel(from: url) { _ in }
-            let known = Set(novel.chapters.map { $0.url })
-            var next = (novel.chapters.map { $0.index }.max() ?? -1) + 1
+            guard !novel.isDeleted else { return }
+
+            var existing: [String: Chapter] = [:]
+            for c in novel.chapters { existing[c.url] = c }
+            var next = replace ? 0 : (novel.chapters.map { $0.index }.max() ?? -1) + 1
             var added = 0
-            for link in info.chapters where !known.contains(link.url) {
-                let chapter = Chapter(url: link.url, title: link.title, index: next)
-                context.insert(chapter)
-                chapter.novel = novel
-                next += 1
-                added += 1
+            for link in info.chapters {
+                if let c = existing.removeValue(forKey: link.url) {
+                    if replace {
+                        c.index = next
+                        if !link.title.isEmpty { c.title = link.title }
+                        next += 1
+                    }
+                } else {
+                    let chapter = Chapter(url: link.url, title: link.title, index: next)
+                    context.insert(chapter)
+                    chapter.novel = novel
+                    next += 1
+                    added += 1
+                }
+            }
+            var removed = 0
+            if replace {
+                for (_, c) in existing {
+                    if c.content == nil {
+                        context.delete(c)
+                        removed += 1
+                    } else {
+                        c.index = next
+                        next += 1
+                    }
+                }
             }
             try? context.save()
-            message = added == 0 ? "No new chapters." : "Added \(added) new chapter(s)."
+            if replace {
+                message = "Chapter list rebuilt: \(info.chapters.count) chapters found, \(removed) removed."
+            } else {
+                message = added == 0 ? "No new chapters." : "Added \(added) new chapter(s)."
+            }
         } catch {
             message = error.localizedDescription
         }
@@ -165,6 +218,14 @@ struct ChapterRow: View {
     let chapter: Chapter
 
     var body: some View {
+        if chapter.isDeleted || chapter.modelContext == nil {
+            EmptyView()
+        } else {
+            row
+        }
+    }
+
+    private var row: some View {
         HStack {
             Text(chapter.title.isEmpty ? "Chapter \(chapter.index + 1)" : chapter.title)
                 .foregroundStyle(chapter.isRead ? .secondary : .primary)

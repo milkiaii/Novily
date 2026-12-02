@@ -3,6 +3,7 @@ import SwiftUI
 
 struct LibraryView: View {
     @Environment(\.modelContext) private var context
+    @Environment(DownloadManager.self) private var downloads
     @Query(sort: \Novel.addedAt, order: .reverse) private var novels: [Novel]
     @AppStorage("appearance") private var appearance = Appearance.system.rawValue
     @State private var showAdd = false
@@ -31,8 +32,7 @@ struct LibraryView: View {
                                 .buttonStyle(.plain)
                                 .contextMenu {
                                     Button(role: .destructive) {
-                                        context.delete(novel)
-                                        try? context.save()
+                                        delete(novel)
                                     } label: {
                                         Label("Remove from library", systemImage: "trash")
                                     }
@@ -64,12 +64,27 @@ struct LibraryView: View {
             .sheet(isPresented: $showAdd) { AddNovelView() }
         }
     }
+
+    private func delete(_ novel: Novel) {
+        // Stop queued downloads first so nothing writes to chapters that are about to disappear.
+        downloads.cancel(novelURL: novel.url)
+        context.delete(novel)
+        try? context.save()
+    }
 }
 
 struct NovelCard: View {
     let novel: Novel
 
     var body: some View {
+        if novel.isDeleted || novel.modelContext == nil {
+            EmptyView()
+        } else {
+            card
+        }
+    }
+
+    private var card: some View {
         VStack(alignment: .leading, spacing: 6) {
             CoverView(data: novel.coverData, title: novel.title)
             Text(novel.title)

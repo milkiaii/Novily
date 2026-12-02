@@ -14,9 +14,16 @@ final class DownloadManager {
     private(set) var queuedURLs: Set<String> = []
     var lastError: String?
 
-    private var queue: [Chapter] = []
+    /// Jobs hold identifiers, never live model objects, so a novel deleted mid-download can't crash us.
+    private struct Job {
+        let id: PersistentIdentifier
+        let url: String
+        let novelURL: String
+    }
+
+    private var queue: [Job] = []
     private var worker: Task<Void, Never>?
-    private let batchSize = 3
+    private let batchSize = 2
 
     var isRunning: Bool { worker != nil }
 
@@ -25,24 +32,39 @@ final class DownloadManager {
     }
 
     func enqueue(_ chapters: [Chapter]) {
-        let fresh = chapters.filter { $0.content == nil && !queuedURLs.contains($0.url) && !inFlight.contains($0.url) }
-        guard !fresh.isEmpty else { return }
+        let jobs: [Job] = chapters.compactMap { chapter in
+            guard !chapter.isDeleted, chapter.modelContext != nil,
+                  chapter.content == nil,
+                  !queuedURLs.contains(chapter.url),
+                  !inFlight.contains(chapter.url) else { return nil }
+            return Job(id: chapter.persistentModelID, url: chapter.url, novelURL: chapter.novel?.url ?? "")
+        }
+        guard !jobs.isEmpty else { return }
+
         if !isRunning {
             total = 0
             done = 0
             failed = 0
             lastError = nil
         }
-        total += fresh.count
-        queue.append(contentsOf: fresh)
-        for c in fresh { queuedURLs.insert(c.url) }
+        total += jobs.count
+        queue.append(contentsOf: jobs)
+        for job in jobs { queuedURLs.insert(job.url) }
         startWorkerIfNeeded()
     }
 
+    /// Stops everything that hasn't started yet. Chapters already being fetched finish on their own.
     func cancel() {
-        worker?.cancel()
         queue.removeAll()
         queuedURLs.removeAll()
+    }
+
+    /// Drops queued chapters of one novel (call before deleting it).
+    func cancel(novelURL: String) {
+        for job in queue where job.novelURL == novelURL {
+            queuedURLs.remove(job.url)
+        }
+        queue.removeAll { $0.novelURL == novelURL }
     }
 
     private func startWorkerIfNeeded() {
@@ -53,20 +75,25 @@ final class DownloadManager {
     }
 
     private func run() async {
-        while !queue.isEmpty && !Task.isCancelled {
+        while !queue.isEmpty {
             let batch = Array(queue.prefix(batchSize))
             queue.removeFirst(batch.count)
-            for c in batch {
-                queuedURLs.remove(c.url)
-                inFlight.insert(c.url)
+            for job in batch {
+                queuedURLs.remove(job.url)
+                inFlight.insert(job.url)
             }
 
-            let urls = batch.map { $0.url }
-            let results = await Self.fetchAll(urls)
+            let results = await Self.fetchAll(batch.map { $0.url })
 
-            for chapter in batch {
-                inFlight.remove(chapter.url)
-                switch results[chapter.url] {
+            var blocked = false
+            for job in batch {
+                inFlight.remove(job.url)
+                guard let chapter = chapter(for: job.id) else {
+                    // Deleted while downloading.
+                    total = max(total - 1, 0)
+                    continue
+                }
+                switch results[job.url] {
                 case .success(let content)?:
                     chapter.content = content.paragraphs.joined(separator: "\n")
                     if chapter.title.isEmpty { chapter.title = content.title }
@@ -74,17 +101,30 @@ final class DownloadManager {
                 case .failure(let error)?:
                     failed += 1
                     lastError = error.localizedDescription
+                    if (error as? ScrapeError) == .blocked { blocked = true }
                 case nil:
                     failed += 1
                 }
             }
             try? context?.save()
-            try? await Task.sleep(nanoseconds: 300_000_000)
+
+            if blocked {
+                // Don't hammer a site that is refusing us; the person can retry after verifying.
+                for job in queue { queuedURLs.remove(job.url) }
+                queue.removeAll()
+                lastError = "The site's bot protection blocked the download. Open a chapter in the reader, finish the check, then download again."
+                break
+            }
+            try? await Task.sleep(nanoseconds: 500_000_000)
         }
-        // Anything left after a cancel is dropped.
-        for c in queue { queuedURLs.remove(c.url) }
-        queue.removeAll()
         worker = nil
+    }
+
+    private func chapter(for id: PersistentIdentifier) -> Chapter? {
+        guard let context else { return nil }
+        var descriptor = FetchDescriptor<Chapter>(predicate: #Predicate { $0.persistentModelID == id })
+        descriptor.fetchLimit = 1
+        return try? context.fetch(descriptor).first
     }
 
     private nonisolated static func fetchAll(_ urls: [String]) async -> [String: Result<ChapterContent, Error>] {

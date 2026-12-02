@@ -29,6 +29,10 @@ enum ParseHelpers {
             .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    static func matches(_ s: String, _ pattern: String) -> Bool {
+        s.range(of: pattern, options: [.regularExpression, .caseInsensitive]) != nil
+    }
+
     /// Reads a <meta> tag by property or name.
     static func meta(_ doc: Document, _ keys: [String]) -> String {
         for key in keys {
@@ -64,17 +68,43 @@ enum ParseHelpers {
         return clean(title)
     }
 
-    /// First number in a string, understanding Arabic-Indic and Persian digits.
-    static func firstNumber(in s: String) -> Int? {
-        var normalized = ""
+    /// Converts Arabic-Indic and Persian digits to ASCII digits.
+    static func normalizeDigits(_ s: String) -> String {
+        var out = String.UnicodeScalarView()
         for scalar in s.unicodeScalars {
             switch scalar.value {
-            case 0x0660...0x0669: normalized.append(Character(UnicodeScalar(scalar.value - 0x0660 + 0x30)!))
-            case 0x06F0...0x06F9: normalized.append(Character(UnicodeScalar(scalar.value - 0x06F0 + 0x30)!))
-            default: normalized.unicodeScalars.append(scalar)
+            case 0x0660...0x0669: out.append(UnicodeScalar(scalar.value - 0x0660 + 0x30)!)
+            case 0x06F0...0x06F9: out.append(UnicodeScalar(scalar.value - 0x06F0 + 0x30)!)
+            default: out.append(scalar)
             }
         }
-        guard let range = normalized.range(of: "\\d+", options: .regularExpression) else { return nil }
-        return Int(normalized[range])
+        return String(out)
+    }
+
+    /// First number in a string, understanding Arabic-Indic and Persian digits.
+    static func firstNumber(in s: String) -> Int? {
+        let n = normalizeDigits(s)
+        guard let range = n.range(of: "\\d+", options: .regularExpression) else { return nil }
+        return Int(n[range])
+    }
+
+    /// The chapter number: the digits after a chapter keyword in the title, else the
+    /// last number in the link's final path component, else the first number in the title.
+    static func chapterNumber(title: String, url: String) -> Int? {
+        let t = normalizeDigits(title)
+        let keyword = "(?:\\bchapter|\\bchap|\\bch|\\bepisode|\\bep|فصل|حلقة)\\.?\\s*[:#\\-]?\\s*\\d+"
+        if let r = t.range(of: keyword, options: [.regularExpression, .caseInsensitive]),
+           let n = firstNumber(in: String(t[r])) {
+            return n
+        }
+        if let u = URL(string: url),
+           let last = u.pathComponents.last(where: { $0 != "/" }) {
+            let decoded = normalizeDigits(last.removingPercentEncoding ?? last)
+            if let r = decoded.range(of: "\\d+(?!.*\\d)", options: .regularExpression),
+               let n = Int(decoded[r]) {
+                return n
+            }
+        }
+        return firstNumber(in: t)
     }
 }

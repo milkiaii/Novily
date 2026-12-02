@@ -5,13 +5,15 @@ import WebKit
 enum ScrapeError: LocalizedError {
     case badURL
     case blocked
+    case http(Int)
     case noContent
     case noChapters
 
     var errorDescription: String? {
         switch self {
         case .badURL: return "That doesn't look like a valid link."
-        case .blocked: return "The site blocked the request (bot protection). Try again in a moment."
+        case .blocked: return "The site's bot protection blocked the request. Finish the check when the browser window appears, then try again."
+        case .http(let code): return "The site returned an error (\(code))."
         case .noContent: return "Couldn't find any chapter text on that page."
         case .noChapters: return "Couldn't find a chapter list on that page."
         }
@@ -24,18 +26,48 @@ struct LoadedPage {
     let usedWebView: Bool
 }
 
+/// Remembers which sites refuse plain requests, so we go straight to the browser view for them.
+enum HostPolicy {
+    private static let key = "webviewHosts"
+
+    static func needsWebView(_ host: String) -> Bool {
+        (UserDefaults.standard.stringArray(forKey: key) ?? []).contains(host)
+    }
+
+    static func markNeedsWebView(_ host: String) {
+        var hosts = UserDefaults.standard.stringArray(forKey: key) ?? []
+        guard !hosts.contains(host) else { return }
+        hosts.append(host)
+        UserDefaults.standard.set(hosts, forKey: key)
+    }
+}
+
 enum PageLoader {
     static let userAgent = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"
 
-    /// Loads a page. Tries a plain request first (fast); falls back to a hidden
-    /// browser view when the site blocks plain requests or needs JavaScript.
-    static func load(_ url: URL, forceWebView: Bool = false) async throws -> LoadedPage {
-        if !forceWebView {
-            if let page = try? await loadWithURLSession(url), !looksBlocked(page.html) {
-                return page
+    /// Loads a page. Tries a plain request first (fast) unless the site is known to need a
+    /// browser view. `expand` renders the page in a browser view and expands "show all" lists.
+    static func load(_ url: URL, forceWebView: Bool = false, expand: Bool = false) async throws -> LoadedPage {
+        let host = (url.host ?? "").lowercased()
+
+        if !forceWebView && !expand && !HostPolicy.needsWebView(host) {
+            do {
+                let page = try await loadWithURLSession(url)
+                if !looksBlocked(page.html) { return page }
+                HostPolicy.markNeedsWebView(host)
+            } catch ScrapeError.blocked {
+                HostPolicy.markNeedsWebView(host)
             }
         }
-        return try await WebViewLoader.load(url)
+
+        do {
+            return try await WebViewLoader.load(url, expand: expand)
+        } catch ScrapeError.blocked {
+            // Let the person pass the check in a visible browser window, then try once more.
+            let shown = await BrowserGate.shared.requestVerification(for: url)
+            guard shown else { throw ScrapeError.blocked }
+            return try await WebViewLoader.load(url, expand: expand)
+        }
     }
 
     static func loadWithURLSession(_ url: URL) async throws -> LoadedPage {
@@ -44,9 +76,9 @@ enum PageLoader {
         request.setValue("text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8", forHTTPHeaderField: "Accept")
         request.setValue("ar,en;q=0.8", forHTTPHeaderField: "Accept-Language")
         let (data, response) = try await URLSession.shared.data(for: request)
-        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
-            throw ScrapeError.blocked
-        }
+        guard let http = response as? HTTPURLResponse else { throw ScrapeError.blocked }
+        if [403, 429, 503].contains(http.statusCode) { throw ScrapeError.blocked }
+        guard (200..<300).contains(http.statusCode) else { throw ScrapeError.http(http.statusCode) }
         let html = String(data: data, encoding: .utf8)
             ?? String(data: data, encoding: .isoLatin1)
             ?? ""
@@ -61,26 +93,80 @@ enum PageLoader {
             "cf-browser-verification",
             "checking your browser",
             "enable javascript and cookies to continue",
-            "attention required! | cloudflare"
+            "attention required! | cloudflare",
+            "cf-challenge"
         ]
         return markers.contains { lower.contains($0) }
+    }
+}
+
+/// A tiny FIFO lock so only one hidden browser page loads at a time.
+@MainActor
+final class AsyncLock {
+    private var locked = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    func acquire() async {
+        if !locked {
+            locked = true
+            return
+        }
+        await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in
+            waiters.append(c)
+        }
+    }
+
+    func release() {
+        if waiters.isEmpty {
+            locked = false
+        } else {
+            waiters.removeFirst().resume()
+        }
     }
 }
 
 /// Loads a page in an off-screen WKWebView and returns the rendered HTML.
 @MainActor
 enum WebViewLoader {
-    static func load(_ url: URL, timeout: TimeInterval = 40) async throws -> LoadedPage {
-        let loader = Loader()
-        return try await loader.run(url, timeout: timeout)
+    private static let lock = AsyncLock()
+
+    static func load(_ url: URL, expand: Bool = false, timeout: TimeInterval = 45) async throws -> LoadedPage {
+        await lock.acquire()
+        defer { lock.release() }
+
+        let page = try await Loader().run(url, expand: expand, timeout: timeout)
+
+        // Share the site's cookies (such as a passed bot check) with plain requests.
+        let cookies = await WKWebsiteDataStore.default().httpCookieStore.allCookies()
+        for cookie in cookies { HTTPCookieStorage.shared.setCookie(cookie) }
+        return page
     }
+
+    private static let expandScript = #"""
+    (function () {
+      var re = /(show all|load more|view all|see all|more chapters|all chapters|عرض الكل|عرض المزيد|تحميل المزيد|المزيد|كل الفصول|جميع الفصول)/i;
+      document.querySelectorAll('details').forEach(function (d) { d.open = true; });
+      document.querySelectorAll('button, a, div, span, li').forEach(function (el) {
+        if (el.children.length > 2) return;
+        var t = (el.innerText || '').trim();
+        if (t.length === 0 || t.length > 30 || !re.test(t)) return;
+        var href = el.getAttribute('href');
+        if (el.tagName === 'A' && href && href !== '#' && href.indexOf('javascript') !== 0) return;
+        try { el.click(); } catch (e) {}
+      });
+      window.scrollTo(0, document.body.scrollHeight);
+      return 'ok';
+    })()
+    """#
+
+    private static let probeScript = "document.body ? (document.body.innerText.length + ':' + document.links.length) : '0'"
 
     @MainActor
     private final class Loader: NSObject, WKNavigationDelegate {
         private var webView: WKWebView?
         private var continuation: CheckedContinuation<Void, Error>?
 
-        func run(_ url: URL, timeout: TimeInterval) async throws -> LoadedPage {
+        func run(_ url: URL, expand: Bool, timeout: TimeInterval) async throws -> LoadedPage {
             let config = WKWebViewConfiguration()
             config.websiteDataStore = .default()
             let view = WKWebView(frame: CGRect(x: 0, y: 0, width: 390, height: 844), configuration: config)
@@ -90,7 +176,7 @@ enum WebViewLoader {
             view.isUserInteractionEnabled = false
             webView = view
 
-            // Attached to the key window (invisibly) so timers and scripts keep running.
+            // Attached to a window (invisibly) so timers and scripts keep running.
             if let scene = UIApplication.shared.connectedScenes.first as? UIWindowScene,
                let window = scene.windows.first {
                 window.addSubview(view)
@@ -99,14 +185,39 @@ enum WebViewLoader {
 
             try await navigate(url)
 
+            // 1. Wait out any bot check that clears by itself.
             let deadline = Date().addingTimeInterval(timeout)
             while true {
-                try await Task.sleep(nanoseconds: 1_500_000_000)
+                try await Task.sleep(nanoseconds: 1_000_000_000)
                 let html = try await currentHTML()
-                if !PageLoader.looksBlocked(html) {
-                    return LoadedPage(html: html, url: view.url ?? url, usedWebView: true)
-                }
+                if !PageLoader.looksBlocked(html) { break }
                 if Date() > deadline { throw ScrapeError.blocked }
+            }
+
+            // 2. Let scripts finish building the page (and expand "show all" lists).
+            try await settle(expand: expand)
+
+            let html = try await currentHTML()
+            return LoadedPage(html: html, url: view.url ?? url, usedWebView: true)
+        }
+
+        private func settle(expand: Bool) async throws {
+            guard let webView else { return }
+            var lastProbe = ""
+            var stable = 0
+            let needed = expand ? 2 : 1
+            for _ in 0..<(expand ? 14 : 8) {
+                if expand { _ = try? await webView.evaluateJavaScript(WebViewLoader.expandScript) }
+                try await Task.sleep(nanoseconds: 600_000_000)
+                let value = try? await webView.evaluateJavaScript(WebViewLoader.probeScript)
+                let probe = (value as? String) ?? "0"
+                if probe == lastProbe {
+                    stable += 1
+                } else {
+                    stable = 0
+                    lastProbe = probe
+                }
+                if stable >= needed { break }
             }
         }
 
