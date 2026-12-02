@@ -199,7 +199,7 @@ enum WebViewLoader {
     })()
     """#
 
-    private static let probeScript ="document.body ? (document.body.innerText.length + ':' + document.links.length) : '0'"
+    private static let probeScript = "document.body ? (document.body.innerText.length + ':' + document.links.length) : '0'"
 
     @MainActor
     private final class Loader: NSObject, WKNavigationDelegate {
