@@ -2,51 +2,38 @@ import Foundation
 
 enum Scraper {
     /// Fetches novel metadata and the full chapter list.
-    /// Accepts the novel's page or any chapter link. For a chapter link it checks parent pages,
-    /// but only accepts one whose chapter list actually contains the chapter you pasted, so
-    /// site-wide index pages are never mistaken for the novel.
+    /// Accepts the novel's page or any chapter link. For a chapter link it only accepts a list
+    /// that actually contains the chapter you pasted, so unrelated pages are never mistaken for the novel.
     static func fetchNovel(from url: URL,
                            progress: @escaping @MainActor (String) -> Void) async throws -> NovelInfo {
         await progress("Loading page…")
         let first = try await PageLoader.load(url, expand: true)
-        let firstInfo = try await novelInfo(from: first, progress: progress)
-        if firstInfo.chapters.count >= 5 { return firstInfo }
+        let info = try await novelInfo(from: first, progress: progress)
+        if info.chapters.count >= 5 { return info }
 
-        // Probably a chapter page: look for the novel page above it.
-        let target = key(first.url.absoluteString)
-        var best: NovelInfo?
-        for ancestor in ancestors(of: first.url) {
-            await progress("Looking for the chapter list…")
-            guard let page = try? await PageLoader.load(ancestor),
-                  let info = try? await novelInfo(from: page, progress: progress) else {
-                if best != nil { break }
-                continue
-            }
-            let containsChapter = info.chapters.contains { key($0.url) == target }
-            if containsChapter && info.chapters.count >= 3 {
-                if best == nil || info.chapters.count >= (best?.chapters.count ?? 0) { best = info }
-            } else if best != nil {
-                break
-            }
-        }
-        if let best { return best }
-        if firstInfo.chapters.count >= 2 { return firstInfo }
+        // Probably a chapter page: find a list that contains it.
+        if let found = await findFromChapter(first, progress: progress) { return found }
+        if info.chapters.count >= 2 { return info }
 
         // Fallback: treat the pasted link as a single chapter.
         let content = try ChapterParser.parse(html: first.html, url: first.url)
         guard content.charCount >= 50 else { throw ScrapeError.noChapters }
-        var single = firstInfo
+        var single = info
         single.chapters = [ChapterLink(url: first.url.absoluteString,
                                        title: content.title.isEmpty ? single.title : content.title)]
         return single
     }
 
     static func fetchChapter(url: URL) async throws -> ChapterContent {
-        var page = try await PageLoader.load(url)
+        let host = (url.host ?? "").lowercased()
+        let rendered = HostPolicy.needsRendering(host)
+        var page = try await PageLoader.load(url, forceWebView: rendered, markHidden: rendered)
         var content = try ChapterParser.parse(html: page.html, url: page.url)
-        if content.charCount < 200 && !page.usedWebView {
-            // Probably rendered by JavaScript; retry in a real browser view.
-            page = try await PageLoader.load(url, forceWebView: true)
+
+        if !rendered && (content.sawWatermark || (content.charCount < 200 && !page.usedWebView)) {
+            // Hidden anti-scraping text, or content built by JavaScript: read the rendered page instead.
+            if content.sawWatermark { HostPolicy.markNeedsRendering(host) }
+            page = try await PageLoader.load(url, forceWebView: true, markHidden: true)
             content = try ChapterParser.parse(html: page.html, url: page.url)
         }
         guard content.charCount >= 50 else { throw ScrapeError.noContent }
@@ -64,30 +51,135 @@ enum Scraper {
         return data
     }
 
-    // MARK: - Helpers
+    // MARK: - Novel page
 
-    /// Parses a novel page; when it links to volume pages, loads each one and merges their chapters.
+    /// Parses a novel page, then widens the chapter list from every place it can be found:
+    /// volume sub-pages, "all chapters" pages and paginated lists.
     private static func novelInfo(from page: LoadedPage,
                                   progress: @escaping @MainActor (String) -> Void) async throws -> NovelInfo {
         var info = try NovelParser.parse(html: page.html, url: page.url)
+        var all = info.chapters
 
+        // Volume sub-pages.
         let volumes = NovelParser.volumes(html: page.html, url: page.url)
-        guard volumes.count >= 2 && volumes.count <= 60 else { return info }
-
-        var merged: [ChapterLink] = []
-        for (i, volume) in volumes.enumerated() {
-            await progress("Loading volume \(i + 1) of \(volumes.count)…")
-            guard let volumeURL = URL(string: volume.url),
-                  let volumePage = try? await PageLoader.load(volumeURL) else { continue }
-            merged += NovelParser.chapters(html: volumePage.html, url: volumePage.url)
+        if volumes.count >= 2 && volumes.count <= 60 {
+            for (i, volume) in volumes.enumerated() {
+                await progress("Loading volume \(i + 1) of \(volumes.count)…")
+                guard let volumeURL = URL(string: volume.url),
+                      let volumePage = try? await PageLoader.load(volumeURL) else { continue }
+                all += NovelParser.chapters(html: volumePage.html, url: volumePage.url)
+            }
         }
-        merged += info.chapters
 
-        var seen = Set<String>()
-        let unique = merged.filter { seen.insert(key($0.url)).inserted }
-        let combined = NovelParser.orderLinks(unique)
+        // Pagination on this page, and separate "all chapters" pages.
+        let pattern = NovelParser.pattern(of: all)
+        if let pattern {
+            all += await crawl(page, pattern: pattern, progress: progress)
+        }
+        for listURL in NovelParser.listPages(html: page.html, url: page.url) {
+            await progress("Opening the full chapter list…")
+            guard let listPage = try? await PageLoader.load(listURL, expand: true) else { continue }
+            if let pattern {
+                all += await crawl(listPage, pattern: pattern, progress: progress)
+            } else if let listInfo = try? NovelParser.parse(html: listPage.html, url: listPage.url) {
+                all += listInfo.chapters
+            }
+        }
+
+        let combined = NovelParser.orderLinks(unique(all))
         if combined.count > info.chapters.count { info.chapters = combined }
         return info
+    }
+
+    /// Reads a list page and every following page of it, until pages stop adding chapters.
+    private static func crawl(_ start: LoadedPage,
+                              pattern: NovelParser.ChapterPattern,
+                              progress: @escaping @MainActor (String) -> Void) async -> [ChapterLink] {
+        var all = NovelParser.chapters(html: start.html, url: start.url, pattern: pattern)
+        var known = Set(all.map { key($0.url) })
+        var visited: Set<String> = [start.url.absoluteString]
+        var frontier = NovelParser.paginationLinks(html: start.html, url: start.url)
+        var pagesLoaded = 0
+        var emptyStreak = 0
+
+        while !frontier.isEmpty && pagesLoaded < 80 && emptyStreak < 2 {
+            let next = frontier.removeFirst()
+            guard visited.insert(next.absoluteString).inserted else { continue }
+            pagesLoaded += 1
+            await progress("Loading chapter list, page \(pagesLoaded + 1)…")
+            guard let page = try? await PageLoader.load(next) else { continue }
+
+            let fresh = NovelParser.chapters(html: page.html, url: page.url, pattern: pattern)
+                .filter { known.insert(key($0.url)).inserted }
+            emptyStreak = fresh.isEmpty ? emptyStreak + 1 : 0
+            all += fresh
+
+            for link in NovelParser.paginationLinks(html: page.html, url: page.url)
+            where !visited.contains(link.absoluteString) && !frontier.contains(link) {
+                frontier.append(link)
+            }
+        }
+        return all
+    }
+
+    // MARK: - From a chapter page
+
+    private static func findFromChapter(_ chapterPage: LoadedPage,
+                                        progress: @escaping @MainActor (String) -> Void) async -> NovelInfo? {
+        let target = key(chapterPage.url.absoluteString)
+
+        // 1. Pages above the chapter (and breadcrumb links): accept one that lists this chapter.
+        var candidates = ancestors(of: chapterPage.url)
+        for crumb in NovelParser.breadcrumbs(html: chapterPage.html, url: chapterPage.url)
+        where !candidates.contains(crumb) {
+            candidates.append(crumb)
+        }
+        var best: NovelInfo?
+        for candidate in candidates {
+            await progress("Looking for the chapter list…")
+            guard let page = try? await PageLoader.load(candidate),
+                  let info = try? await novelInfo(from: page, progress: progress) else { continue }
+            let containsChapter = info.chapters.contains { key($0.url) == target }
+            if containsChapter && info.chapters.count >= 3 {
+                if best == nil || info.chapters.count > (best?.chapters.count ?? 0) { best = info }
+            }
+        }
+        if let best { return best }
+
+        // 2. An "all chapters" link on the chapter page itself.
+        let segments = chapterPage.url.path.split(separator: "/").map(String.init)
+        let depth = segments.count
+        guard depth >= 1 else { return nil }
+        let keep = depth <= 2 ? depth - 1 : depth - 2
+        let prefix = keep == 0 ? "/" : "/" + segments.prefix(keep).joined(separator: "/") + "/"
+        let pattern = NovelParser.ChapterPattern(prefix: prefix, depth: depth)
+
+        for listURL in NovelParser.listPages(html: chapterPage.html, url: chapterPage.url) {
+            await progress("Opening the full chapter list…")
+            guard let listPage = try? await PageLoader.load(listURL, expand: true) else { continue }
+            let chapters = NovelParser.orderLinks(unique(await crawl(listPage, pattern: pattern, progress: progress)))
+            guard chapters.count >= 3, chapters.contains(where: { key($0.url) == target }) else { continue }
+
+            // Use the novel's own page for the cover and description when it can be found.
+            var info = (try? NovelParser.parse(html: listPage.html, url: listPage.url))
+            if keep > 0,
+               let novelURL = URL(string: prefix, relativeTo: chapterPage.url)?.absoluteURL,
+               let novelPage = try? await PageLoader.load(novelURL),
+               let novelMeta = try? NovelParser.parse(html: novelPage.html, url: novelPage.url) {
+                info = novelMeta
+            }
+            guard var result = info else { continue }
+            result.chapters = chapters
+            return result
+        }
+        return nil
+    }
+
+    // MARK: - Helpers
+
+    private static func unique(_ links: [ChapterLink]) -> [ChapterLink] {
+        var seen = Set<String>()
+        return links.filter { seen.insert(key($0.url)).inserted }
     }
 
     /// Parent pages of a URL, nearest first, never the site's home page.

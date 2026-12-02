@@ -40,12 +40,23 @@ struct AddNovelView: View {
                     }
                     .disabled(isLoading || urlText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
 
-                    if isLoading && !status.isEmpty {
+                    if !status.isEmpty {
                         Text(status).font(.footnote).foregroundStyle(.secondary)
                     }
                     if let errorMessage {
                         Text(errorMessage).font(.footnote).foregroundStyle(.red)
                     }
+                }
+
+                Section {
+                    Button {
+                        Task { await copyReport() }
+                    } label: {
+                        Label("Copy page report", systemImage: "doc.on.clipboard")
+                    }
+                    .disabled(isLoading || urlText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                } footer: {
+                    Text("For troubleshooting: copies a description of the page's structure. Paste it to Claude if a site doesn't load properly.")
                 }
             }
             .navigationTitle("Add Novel")
@@ -64,6 +75,26 @@ struct AddNovelView: View {
         if !s.lowercased().hasPrefix("http") { s = "https://" + s }
         guard let url = URL(string: s), url.host != nil else { return nil }
         return url
+    }
+
+    @MainActor
+    private func copyReport() async {
+        guard let url = normalizedURL(urlText) else {
+            errorMessage = ScrapeError.badURL.localizedDescription
+            return
+        }
+        isLoading = true
+        errorMessage = nil
+        status = "Reading the page…"
+        defer { isLoading = false }
+        do {
+            let page = try await PageLoader.load(url, expand: true)
+            UIPasteboard.general.string = PageReport.make(page: page)
+            status = "Report copied. Paste it to Claude."
+        } catch {
+            status = ""
+            errorMessage = error.localizedDescription
+        }
     }
 
     @MainActor
@@ -100,6 +131,7 @@ struct AddNovelView: View {
             try context.save()
             dismiss()
         } catch {
+            status = ""
             errorMessage = error.localizedDescription
         }
     }

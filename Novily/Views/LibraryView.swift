@@ -95,6 +95,7 @@ struct NovelCard: View {
                 .font(.caption2)
                 .foregroundStyle(.secondary)
         }
+        .contentShape(Rectangle())
     }
 }
 
@@ -106,24 +107,29 @@ struct CoverView: View {
         Color.clear
             .aspectRatio(2.0 / 3.0, contentMode: .fit)
             .overlay {
-                if let data, let image = UIImage(data: data) {
-                    Image(uiImage: image)
-                        .resizable()
-                        .scaledToFill()
-                } else {
-                    ZStack {
-                        LinearGradient(colors: [.indigo, .purple],
-                                       startPoint: .topLeading,
-                                       endPoint: .bottomTrailing)
-                        Text(title)
-                            .font(.caption.bold())
-                            .foregroundStyle(.white)
-                            .multilineTextAlignment(.center)
-                            .padding(8)
+                // A filled image is larger than its frame; it must not catch taps meant for a neighbor.
+                Group {
+                    if let data, let image = UIImage(data: data) {
+                        Image(uiImage: image)
+                            .resizable()
+                            .scaledToFill()
+                    } else {
+                        ZStack {
+                            LinearGradient(colors: [.indigo, .purple],
+                                           startPoint: .topLeading,
+                                           endPoint: .bottomTrailing)
+                            Text(title)
+                                .font(.caption.bold())
+                                .foregroundStyle(.white)
+                                .multilineTextAlignment(.center)
+                                .padding(8)
+                        }
                     }
                 }
+                .allowsHitTesting(false)
             }
             .clipShape(RoundedRectangle(cornerRadius: 10))
+            .contentShape(RoundedRectangle(cornerRadius: 10))
             .shadow(color: .black.opacity(0.15), radius: 4, y: 2)
     }
 }

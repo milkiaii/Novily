@@ -54,6 +54,94 @@ enum NovelParser {
         return orderLinks(best.map { ChapterLink(url: $0.url, title: $0.title) })
     }
 
+    // MARK: - Chapter URL pattern, list pages, pagination
+
+    /// The shared URL shape of a novel's chapters: a path prefix and a path depth.
+    struct ChapterPattern {
+        let prefix: String
+        let depth: Int
+    }
+
+    /// Works out the URL shape shared by a set of chapter links.
+    static func pattern(of links: [ChapterLink]) -> ChapterPattern? {
+        let segments: [[String]] = links.compactMap { URL(string: $0.url) }
+            .map { normalizedPath($0.path).split(separator: "/").map(String.init) }
+        guard segments.count >= 2 else { return nil }
+        let depthCounts = Dictionary(grouping: segments, by: { $0.count }).mapValues { $0.count }
+        guard let depth = depthCounts.max(by: { $0.value < $1.value })?.key, depth >= 1 else { return nil }
+
+        let same = segments.filter { $0.count == depth }
+        var common = same[0]
+        for s in same.dropFirst() {
+            var i = 0
+            while i < common.count && i < s.count && common[i] == s[i] { i += 1 }
+            common = Array(common.prefix(i))
+        }
+        // The shared part must stop before each chapter's own slug.
+        let keep = min(common.count, depth - 1)
+        let prefix = keep == 0 ? "/" : "/" + common.prefix(keep).joined(separator: "/") + "/"
+        return ChapterPattern(prefix: prefix, depth: depth)
+    }
+
+    /// Chapter links on a page that match a known chapter URL shape (wherever the page lives).
+    static func chapters(html: String, url: URL, pattern: ChapterPattern) -> [ChapterLink] {
+        guard let doc = try? SwiftSoup.parse(html, url.absoluteString) else { return [] }
+        let list = entries(doc: doc, page: url, scope: pattern.prefix).filter { $0.depth == pattern.depth }
+        return orderLinks(list.map { ChapterLink(url: $0.url, title: $0.title) })
+    }
+
+    /// Links such as "All chapters" / "جميع الفصول" that lead to the full list.
+    static func listPages(html: String, url: URL) -> [URL] {
+        guard let doc = try? SwiftSoup.parse(html, url.absoluteString),
+              let anchors = try? doc.select("a[href]").array() else { return [] }
+        let words = "(all chapters|chapter list|chapters list|view all|see all|جميع الفصول|كل الفصول|قائمة الفصول|عرض الكل|عرض جميع|فهرس)"
+        var out: [URL] = []
+        for a in anchors {
+            guard let abs = try? a.absUrl("href"), let u = URL(string: abs),
+                  u.host?.lowercased() == url.host?.lowercased(), u.fragment == nil else { continue }
+            let text = (try? a.text()) ?? ""
+            guard text.count < 40, ParseHelpers.matches(text, words),
+                  u.path != url.path || u.query != nil, !out.contains(u) else { continue }
+            out.append(u)
+        }
+        return Array(out.prefix(3))
+    }
+
+    /// "Next page" style links of a paginated list.
+    static func paginationLinks(html: String, url: URL) -> [URL] {
+        guard let doc = try? SwiftSoup.parse(html, url.absoluteString),
+              let anchors = try? doc.select("a[href]").array() else { return [] }
+        var out: [URL] = []
+        for a in anchors {
+            guard let abs = try? a.absUrl("href"), let u = URL(string: abs),
+                  u.host?.lowercased() == url.host?.lowercased() else { continue }
+            let rel = ((try? a.attr("rel")) ?? "").lowercased()
+            let isPage = rel.contains("next")
+                || ParseHelpers.matches(u.absoluteString, "[?&](page|paged|pg|p)=\\d+")
+                || ParseHelpers.matches(u.path, "/page/\\d+/?$")
+            guard isPage else { continue }
+            var comps = URLComponents(url: u, resolvingAgainstBaseURL: false)
+            comps?.fragment = nil
+            guard let clean = comps?.url, clean != url, !out.contains(clean) else { continue }
+            out.append(clean)
+        }
+        return out
+    }
+
+    /// Links inside breadcrumb navigation (usually the novel page is one of them).
+    static func breadcrumbs(html: String, url: URL) -> [URL] {
+        guard let doc = try? SwiftSoup.parse(html, url.absoluteString),
+              let anchors = try? doc.select("[class*=breadcrumb] a[href], nav[aria-label*=readcrumb] a[href], [itemtype*=BreadcrumbList] a[href]").array() else { return [] }
+        var out: [URL] = []
+        for a in anchors {
+            guard let abs = try? a.absUrl("href"), let u = URL(string: abs),
+                  u.host?.lowercased() == url.host?.lowercased(),
+                  u.path != "/", !u.path.isEmpty, u.path != url.path, !out.contains(u) else { continue }
+            out.append(u)
+        }
+        return out
+    }
+
     /// Sorts by chapter number when numbering is consistent; otherwise keeps page order
     /// (reversed when the page lists newest first).
     static func orderLinks(_ links: [ChapterLink]) -> [ChapterLink] {

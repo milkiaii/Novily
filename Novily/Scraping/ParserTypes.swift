@@ -19,6 +19,8 @@ struct ChapterContent {
     var title: String
     var paragraphs: [String]
     var nextURL: String?
+    /// True when anti-scraping text was found (and removed) in the chapter.
+    var sawWatermark: Bool = false
 
     var charCount: Int { paragraphs.reduce(0) { $0 + $1.count } }
 }

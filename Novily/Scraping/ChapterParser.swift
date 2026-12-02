@@ -12,12 +12,21 @@ enum ChapterParser {
         "script", "style", "noscript", "iframe", "ins", "form", "button", "nav", "aside",
         "select", "svg", ".adsbygoogle", "[class*=advert]", "[id*=advert]",
         "[class*=popup]", "[class*=sponsor]", "[class*=share]", "[class*=related]",
-        "[class*=comment]", "[id*=comment]", "[class*=breadcrumb]", "[class*=social]"
+        "[class*=comment]", "[id*=comment]", "[class*=breadcrumb]", "[class*=social]",
+        "[hidden]", "[aria-hidden=true]", "[data-nv-hidden]"
     ]
 
     private static let blockTags: Set<String> = [
         "p", "div", "br", "h1", "h2", "h3", "h4", "h5", "h6", "li",
         "blockquote", "section", "article", "tr", "hr"
+    ]
+
+    private static let hiddenStylePatterns = [
+        "display\\s*:\\s*none",
+        "visibility\\s*:\\s*hidden",
+        "font-size\\s*:\\s*0(px|em|rem|pt|%)?\\s*(;|!|$)",
+        "opacity\\s*:\\s*0(\\.0+)?\\s*(;|!|$)",
+        "(left|top|text-indent)\\s*:\\s*-\\d{3,}"
     ]
 
     static func parse(html: String, url: URL) throws -> ChapterContent {
@@ -26,15 +35,27 @@ enum ChapterParser {
 
         let next = findNext(doc, current: url)
         let title = chapterTitle(doc)
+        let hiddenClasses = cssHiddenClasses(doc)
 
         guard let container = findContainer(doc, rule: rule) else {
-            return ChapterContent(title: title, paragraphs: [], nextURL: next)
+            return ChapterContent(title: title, paragraphs: [], nextURL: next, sawWatermark: false)
         }
 
-        // Strip junk inside the content block only.
+        // Strip junk and anything hidden from view, inside the content block only.
         let containerID = ObjectIdentifier(container)
         for selector in noiseSelectors + (rule?.removeSelectors ?? []) {
             guard let found = try? container.select(selector).array() else { continue }
+            for el in found where ObjectIdentifier(el) != containerID {
+                _ = try? el.remove()
+            }
+        }
+        if let styled = try? container.select("[style]").array() {
+            for el in styled where ObjectIdentifier(el) != containerID {
+                if isHiddenStyle((try? el.attr("style")) ?? "") { _ = try? el.remove() }
+            }
+        }
+        for cls in hiddenClasses {
+            guard let found = try? container.select(".\(cls)").array() else { continue }
             for el in found where ObjectIdentifier(el) != containerID {
                 _ = try? el.remove()
             }
@@ -45,8 +66,41 @@ enum ChapterParser {
         collect(container, into: &lines, current: &current)
         flush(&lines, &current)
 
-        let paragraphs = lines.filter { !isJunk($0) }
-        return ChapterContent(title: title, paragraphs: paragraphs, nextURL: next)
+        var sawWatermark = false
+        var paragraphs: [String] = []
+        for line in lines {
+            var text = line
+            if TextCleaner.isWatermark(text) {
+                sawWatermark = true
+                text = TextCleaner.clean(text)
+            }
+            if !text.isEmpty && !isJunk(text) { paragraphs.append(text) }
+        }
+        return ChapterContent(title: title, paragraphs: paragraphs, nextURL: next, sawWatermark: sawWatermark)
+    }
+
+    // MARK: - Hidden content
+
+    private static func isHiddenStyle(_ style: String) -> Bool {
+        let lower = style.lowercased()
+        return hiddenStylePatterns.contains { lower.range(of: $0, options: .regularExpression) != nil }
+    }
+
+    /// Class names that the page's own <style> blocks hide.
+    private static func cssHiddenClasses(_ doc: Document) -> [String] {
+        guard let styles = try? doc.select("style").array() else { return [] }
+        var classes = Set<String>()
+        for style in styles {
+            let css = style.data()
+            guard let regex = try? NSRegularExpression(pattern: "\\.([A-Za-z_][A-Za-z0-9_-]*)\\s*\\{([^}]*)\\}") else { continue }
+            let range = NSRange(css.startIndex..., in: css)
+            for match in regex.matches(in: css, range: range) {
+                guard let nameRange = Range(match.range(at: 1), in: css),
+                      let bodyRange = Range(match.range(at: 2), in: css) else { continue }
+                if isHiddenStyle(String(css[bodyRange])) { classes.insert(String(css[nameRange])) }
+            }
+        }
+        return Array(classes)
     }
 
     // MARK: - Container detection
@@ -127,13 +181,17 @@ enum ChapterParser {
 
     // MARK: - Title and next link
 
+    private static func isPlaceholderTitle(_ t: String) -> Bool {
+        ParseHelpers.matches(t, "(محمي|محتوى|protected|loading|جاري)")
+    }
+
     private static func chapterTitle(_ doc: Document) -> String {
         for selector in [".chapter-title", "#chapter-heading", ".entry-title", "h1", "h2"] {
             let t = ParseHelpers.text(doc, selector)
-            if !t.isEmpty && t.count < 200 { return t }
+            if !t.isEmpty && t.count < 200 && !isPlaceholderTitle(t) { return t }
         }
         let og = ParseHelpers.meta(doc, ["og:title"])
-        if !og.isEmpty { return ParseHelpers.stripSiteSuffix(og) }
+        if !og.isEmpty && !isPlaceholderTitle(og) { return ParseHelpers.stripSiteSuffix(og) }
         return ParseHelpers.stripSiteSuffix(ParseHelpers.clean((try? doc.title()) ?? ""))
     }
 

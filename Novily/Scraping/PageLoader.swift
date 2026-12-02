@@ -28,13 +28,21 @@ struct LoadedPage {
 
 /// Remembers which sites refuse plain requests, so we go straight to the browser view for them.
 enum HostPolicy {
-    private static let key = "webviewHosts"
+    private static let webViewKey = "webviewHosts"
+    private static let renderKey = "renderHosts"
 
-    static func needsWebView(_ host: String) -> Bool {
+    static func needsWebView(_ host: String) -> Bool { has(host, webViewKey) }
+    static func markNeedsWebView(_ host: String) { add(host, webViewKey) }
+
+    /// Sites that hide junk in the page source, so chapters must be read from the rendered page.
+    static func needsRendering(_ host: String) -> Bool { has(host, renderKey) }
+    static func markNeedsRendering(_ host: String) { add(host, renderKey) }
+
+    private static func has(_ host: String, _ key: String) -> Bool {
         (UserDefaults.standard.stringArray(forKey: key) ?? []).contains(host)
     }
 
-    static func markNeedsWebView(_ host: String) {
+    private static func add(_ host: String, _ key: String) {
         var hosts = UserDefaults.standard.stringArray(forKey: key) ?? []
         guard !hosts.contains(host) else { return }
         hosts.append(host)
@@ -47,7 +55,10 @@ enum PageLoader {
 
     /// Loads a page. Tries a plain request first (fast) unless the site is known to need a
     /// browser view. `expand` renders the page in a browser view and expands "show all" lists.
-    static func load(_ url: URL, forceWebView: Bool = false, expand: Bool = false) async throws -> LoadedPage {
+    static func load(_ url: URL,
+                     forceWebView: Bool = false,
+                     expand: Bool = false,
+                     markHidden: Bool = false) async throws -> LoadedPage {
         let host = (url.host ?? "").lowercased()
 
         if !forceWebView && !expand && !HostPolicy.needsWebView(host) {
@@ -61,12 +72,12 @@ enum PageLoader {
         }
 
         do {
-            return try await WebViewLoader.load(url, expand: expand)
+            return try await WebViewLoader.load(url, expand: expand, markHidden: markHidden)
         } catch ScrapeError.blocked {
             // Let the person pass the check in a visible browser window, then try once more.
             let shown = await BrowserGate.shared.requestVerification(for: url)
             guard shown else { throw ScrapeError.blocked }
-            return try await WebViewLoader.load(url, expand: expand)
+            return try await WebViewLoader.load(url, expand: expand, markHidden: markHidden)
         }
     }
 
@@ -130,11 +141,14 @@ final class AsyncLock {
 enum WebViewLoader {
     private static let lock = AsyncLock()
 
-    static func load(_ url: URL, expand: Bool = false, timeout: TimeInterval = 45) async throws -> LoadedPage {
+    static func load(_ url: URL,
+                     expand: Bool = false,
+                     markHidden: Bool = false,
+                     timeout: TimeInterval = 45) async throws -> LoadedPage {
         await lock.acquire()
         defer { lock.release() }
 
-        let page = try await Loader().run(url, expand: expand, timeout: timeout)
+        let page = try await Loader().run(url, expand: expand, markHidden: markHidden, timeout: timeout)
 
         // Share the site's cookies (such as a passed bot check) with plain requests.
         let cookies = await WKWebsiteDataStore.default().httpCookieStore.allCookies()
@@ -145,13 +159,16 @@ enum WebViewLoader {
     private static let expandScript = #"""
     (function () {
       var re = /(show all|load more|view all|see all|more chapters|all chapters|عرض الكل|عرض المزيد|تحميل المزيد|المزيد|كل الفصول|جميع الفصول)/i;
+      var tab = /^\s*(chapters|chapter list|الفصول|قائمة الفصول)\s*$/i;
       document.querySelectorAll('details').forEach(function (d) { d.open = true; });
       document.querySelectorAll('button, a, div, span, li').forEach(function (el) {
         if (el.children.length > 2) return;
         var t = (el.innerText || '').trim();
-        if (t.length === 0 || t.length > 30 || !re.test(t)) return;
+        if (t.length === 0 || t.length > 30) return;
         var href = el.getAttribute('href');
-        if (el.tagName === 'A' && href && href !== '#' && href.indexOf('javascript') !== 0) return;
+        var inPage = !href || href.charAt(0) === '#' || href.indexOf('javascript') === 0;
+        // Buttons that reveal more, and in-page tabs named "Chapters". Real links are left alone.
+        if (!((re.test(t) || tab.test(t)) && inPage)) return;
         try { el.click(); } catch (e) {}
       });
       window.scrollTo(0, document.body.scrollHeight);
@@ -159,14 +176,37 @@ enum WebViewLoader {
     })()
     """#
 
-    private static let probeScript = "document.body ? (document.body.innerText.length + ':' + document.links.length) : '0'"
+    /// Tags every element the browser doesn't actually show, so hidden anti-scraping text can be dropped.
+    private static let hiddenScript = #"""
+    (function () {
+      function clear(c) { return c === 'transparent' || /rgba\(\s*\d+,\s*\d+,\s*\d+,\s*0\s*\)/.test(c); }
+      var els = document.body ? document.body.querySelectorAll('*') : [];
+      for (var i = 0; i < els.length; i++) {
+        var el = els[i];
+        var tag = el.tagName;
+        if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'NOSCRIPT' || tag === 'BR') continue;
+        var cs = window.getComputedStyle(el);
+        var hide = cs.display === 'none' || cs.visibility === 'hidden' || cs.visibility === 'collapse'
+          || parseFloat(cs.opacity) === 0 || parseFloat(cs.fontSize) === 0 || clear(cs.color)
+          || parseFloat(cs.textIndent) <= -999;
+        if (!hide && (cs.position === 'absolute' || cs.position === 'fixed')) {
+          var r = el.getBoundingClientRect();
+          if (r.right <= 0 || r.bottom <= 0 || r.left > window.innerWidth + 1000) hide = true;
+        }
+        if (hide) el.setAttribute('data-nv-hidden', '1');
+      }
+      return 'ok';
+    })()
+    """#
+
+    private static let probeScript ="document.body ? (document.body.innerText.length + ':' + document.links.length) : '0'"
 
     @MainActor
     private final class Loader: NSObject, WKNavigationDelegate {
         private var webView: WKWebView?
         private var continuation: CheckedContinuation<Void, Error>?
 
-        func run(_ url: URL, expand: Bool, timeout: TimeInterval) async throws -> LoadedPage {
+        func run(_ url: URL, expand: Bool, markHidden: Bool, timeout: TimeInterval) async throws -> LoadedPage {
             let config = WKWebViewConfiguration()
             config.websiteDataStore = .default()
             let view = WKWebView(frame: CGRect(x: 0, y: 0, width: 390, height: 844), configuration: config)
@@ -196,6 +236,9 @@ enum WebViewLoader {
 
             // 2. Let scripts finish building the page (and expand "show all" lists).
             try await settle(expand: expand)
+            if markHidden {
+                _ = try? await view.evaluateJavaScript(WebViewLoader.hiddenScript)
+            }
 
             let html = try await currentHTML()
             return LoadedPage(html: html, url: view.url ?? url, usedWebView: true)

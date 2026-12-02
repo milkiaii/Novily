@@ -46,7 +46,10 @@ struct ReaderView: View {
                         .id("top")
 
                     if let content = chapter.content {
-                        let lines = content.split(separator: "\n", omittingEmptySubsequences: true).map(String.init)
+                        // Also cleans chapters downloaded before the watermark filter existed.
+                        let lines = content.split(separator: "\n", omittingEmptySubsequences: true)
+                            .map { TextCleaner.clean(String($0)) }
+                            .filter { !$0.isEmpty }
                         ForEach(Array(lines.enumerated()), id: \.offset) { _, line in
                             Text(line)
                                 .font(.system(size: fontSize, design: font.design))
