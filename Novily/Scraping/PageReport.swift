@@ -76,6 +76,36 @@ enum PageReport {
             }
         }
 
+        // The first volume-like section's markup (header and buttons), with the long chapter list cut out.
+        out.append("")
+        out.append("FIRST VOLUME SECTION")
+        if let section = try? doc.select("section[class*=volume], div[class*=volume__], [class*=volume-]").first(),
+           var markup = try? section.outerHtml() {
+            markup = markup.replacingOccurrences(of: "<li[\\s\\S]*?</li>", with: "", options: .regularExpression)
+            out.append(ParseHelpers.clean(String(markup.prefix(2500))).prefix(1200).description)
+        }
+
+        // Names of AJAX actions the page's scripts and buttons use.
+        var actions = Set<String>()
+        if let scripts = try? doc.select("script").array() {
+            for s in scripts {
+                let code = s.data()
+                var searchStart = code.startIndex
+                while let r = code.range(of: "action['\"]?\\s*[:=]\\s*['\"][A-Za-z0-9_\\-]+['\"]",
+                                         options: .regularExpression,
+                                         range: searchStart..<code.endIndex) {
+                    actions.insert(String(code[r]))
+                    searchStart = r.upperBound
+                    if actions.count > 12 { break }
+                }
+            }
+        }
+        if let tagged = try? doc.select("[data-action]").array() {
+            for el in tagged.prefix(8) { actions.insert("data-action=" + ((try? el.attr("data-action")) ?? "")) }
+        }
+        out.append("")
+        out.append("AJAX ACTIONS: " + actions.sorted().joined(separator: " ; "))
+
         // As a chapter page.
         out.append("")
         let tatweel = page.html.unicodeScalars.filter { $0.value == 0x0640 }.count

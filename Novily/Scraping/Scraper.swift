@@ -30,9 +30,8 @@ enum Scraper {
         var page = try await PageLoader.load(url, forceWebView: rendered, markHidden: rendered)
         var content = try ChapterParser.parse(html: page.html, url: page.url)
 
-        if !rendered && (content.sawWatermark || (content.charCount < 200 && !page.usedWebView)) {
-            // Hidden anti-scraping text, or content built by JavaScript: read the rendered page instead.
-            if content.sawWatermark { HostPolicy.markNeedsRendering(host) }
+        if !rendered && content.charCount < 200 && !page.usedWebView {
+            // Content built by JavaScript: read the rendered page instead.
             page = try await PageLoader.load(url, forceWebView: true, markHidden: true)
             content = try ChapterParser.parse(html: page.html, url: page.url)
         }

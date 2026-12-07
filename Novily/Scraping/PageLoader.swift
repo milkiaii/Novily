@@ -29,7 +29,7 @@ struct LoadedPage {
 /// Remembers which sites refuse plain requests, so we go straight to the browser view for them.
 enum HostPolicy {
     private static let webViewKey = "webviewHosts"
-    private static let renderKey = "renderHosts"
+    private static let renderKey = "renderHosts.v2"
 
     static func needsWebView(_ host: String) -> Bool { has(host, webViewKey) }
     static func markNeedsWebView(_ host: String) { add(host, webViewKey) }
@@ -156,24 +156,42 @@ enum WebViewLoader {
         return page
     }
 
-    private static let expandScript = #"""
-    (function () {
-      var re = /(show all|load more|view all|see all|more chapters|all chapters|عرض الكل|عرض المزيد|تحميل المزيد|المزيد|كل الفصول|جميع الفصول)/i;
-      var tab = /^\s*(chapters|chapter list|الفصول|قائمة الفصول)\s*$/i;
+    /// One step of the sweep: click "load more" style controls that are on screen, open collapsed
+    /// sections, scroll inner lists to their end, then scroll the page to __Y__.
+    /// Returns "pageHeight:linkCount".
+    private static let sweepScript = #"""
+    (function (y) {
+      var more = /(show more|load more|more chapters|view all|see all|show all|all chapters|عرض المزيد|تحميل المزيد|المزيد|عرض الكل|كل الفصول|جميع الفصول)/i;
+      var tab = /^\s*(chapters|chapter list|الفصول|قائمة الفصول|عرض قائمة الفصول)\s*$/i;
+      function visible(el) {
+        var r = el.getBoundingClientRect();
+        return r.width > 0 && r.height > 0 && r.bottom > -200 && r.top < window.innerHeight + 200;
+      }
+      function inPage(el) {
+        var href = el.getAttribute('href');
+        return !href || href.charAt(0) === '#' || href.indexOf('javascript') === 0;
+      }
       document.querySelectorAll('details').forEach(function (d) { d.open = true; });
       document.querySelectorAll('button, a, div, span, li').forEach(function (el) {
-        if (el.children.length > 2) return;
+        if (el.children.length > 2 || !inPage(el) || !visible(el)) return;
         var t = (el.innerText || '').trim();
         if (t.length === 0 || t.length > 30) return;
-        var href = el.getAttribute('href');
-        var inPage = !href || href.charAt(0) === '#' || href.indexOf('javascript') === 0;
-        // Buttons that reveal more, and in-page tabs named "Chapters". Real links are left alone.
-        if (!((re.test(t) || tab.test(t)) && inPage)) return;
-        try { el.click(); } catch (e) {}
+        if (more.test(t) || tab.test(t)) { try { el.click(); } catch (e) {} }
       });
-      window.scrollTo(0, document.body.scrollHeight);
-      return 'ok';
-    })()
+      document.querySelectorAll('[aria-expanded="false"]').forEach(function (el) {
+        if (el.closest('[class*="volume"], [class*="chapter"]') && visible(el)) {
+          try { el.click(); } catch (e) {}
+        }
+      });
+      document.querySelectorAll('*').forEach(function (el) {
+        if (el.scrollHeight > el.clientHeight + 50) {
+          var o = window.getComputedStyle(el).overflowY;
+          if (o === 'auto' || o === 'scroll') el.scrollTop = el.scrollHeight;
+        }
+      });
+      window.scrollTo(0, y);
+      return document.documentElement.scrollHeight + ':' + document.links.length;
+    })(__Y__)
     """#
 
     /// Tags every element the browser doesn't actually show, so hidden anti-scraping text can be dropped.
@@ -244,13 +262,45 @@ enum WebViewLoader {
             return LoadedPage(html: html, url: view.url ?? url, usedWebView: true)
         }
 
+        /// Scrolls down the page in steps smaller than the screen, so lazy loaders fire for every
+        /// section, and keeps going until the number of links stops growing at the bottom.
+        private func sweep() async throws {
+            guard let webView else { return }
+            let screen = 844.0
+            var y = 0.0
+            var lastLinks = -1
+            var stable = 0
+            let deadline = Date().addingTimeInterval(90)
+
+            while Date() < deadline {
+                let script = WebViewLoader.sweepScript.replacingOccurrences(of: "__Y__", with: String(Int(y)))
+                let value = try? await webView.evaluateJavaScript(script)
+                try await Task.sleep(nanoseconds: 400_000_000)
+
+                let parts = ((value as? String) ?? "0:0").split(separator: ":")
+                let height = Double(parts.first ?? "0") ?? 0
+                let links = Int(parts.last ?? "0") ?? 0
+                let atBottom = y + screen + 60 >= height
+
+                if atBottom {
+                    stable = (links == lastLinks) ? stable + 1 : 0
+                    if stable >= 6 { break }
+                    y = max(height - screen, 0)   // stay at the bottom so end-of-list loaders keep firing
+                } else {
+                    stable = 0
+                    y += 600
+                }
+                lastLinks = links
+            }
+        }
+
         private func settle(expand: Bool) async throws {
             guard let webView else { return }
+            if expand { try await sweep() }
             var lastProbe = ""
             var stable = 0
             let needed = expand ? 2 : 1
-            for _ in 0..<(expand ? 14 : 8) {
-                if expand { _ = try? await webView.evaluateJavaScript(WebViewLoader.expandScript) }
+            for _ in 0..<(expand ? 6 : 8) {
                 try await Task.sleep(nanoseconds: 600_000_000)
                 let value = try? await webView.evaluateJavaScript(WebViewLoader.probeScript)
                 let probe = (value as? String) ?? "0"

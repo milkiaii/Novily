@@ -22,7 +22,10 @@ enum NovelParser {
         if chapters.isEmpty {
             chapters = clusterFallback(doc: doc, page: url)
         }
-        return NovelInfo(sourceURL: url.absoluteString,
+        // Drop "#novel-chapters" style fragments so the same novel always has the same address.
+        var source = URLComponents(url: url, resolvingAgainstBaseURL: false)
+        source?.fragment = nil
+        return NovelInfo(sourceURL: source?.url?.absoluteString ?? url.absoluteString,
                          title: meta.title,
                          synopsis: meta.synopsis,
                          author: meta.author,
@@ -215,7 +218,7 @@ enum NovelParser {
         guard let anchors = try? doc.select("a[href]").array() else { return [] }
         let host = page.host?.lowercased()
         let skipExtensions: Set<String> = ["jpg", "jpeg", "png", "gif", "webp", "css", "js", "xml", "pdf", "svg"]
-        var seen = Set<String>()
+        var indexByKey: [String: Int] = [:]
         var out: [Entry] = []
 
         for a in anchors {
@@ -231,12 +234,29 @@ enum NovelParser {
             var comps = URLComponents(url: u, resolvingAgainstBaseURL: false)
             comps?.fragment = nil
             let key = comps?.url?.absoluteString ?? abs
-            if !seen.insert(key).inserted { continue }
+            let title = titleOf(a, url: key)
 
+            // The same chapter is often linked twice ("Continue reading", "Latest chapters", the list):
+            // keep the entry with the cleanest chapter title.
+            if let existing = indexByKey[key] {
+                if titleScore(title) > titleScore(out[existing].title) {
+                    out[existing] = Entry(url: key, path: path, depth: out[existing].depth, title: title)
+                }
+                continue
+            }
+            indexByKey[key] = out.count
             let depth = path.split(separator: "/").count
-            out.append(Entry(url: key, path: path, depth: depth, title: titleOf(a, url: key)))
+            out.append(Entry(url: key, path: path, depth: depth, title: title))
         }
         return out
+    }
+
+    private static func titleScore(_ t: String) -> Int {
+        var score = 0
+        if ParseHelpers.matches(t, chapterWord) { score += 2 }
+        if ParseHelpers.matches(t, "(أكمل|تابع|continue|resume|read now|start reading)") { score -= 4 }
+        if t.count > 100 { score -= 1 }
+        return score
     }
 
     private static func titleOf(_ a: Element, url: String) -> String {
