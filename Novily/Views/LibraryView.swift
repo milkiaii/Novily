@@ -128,11 +128,11 @@ struct LibraryView: View {
                     Button { filter = option } label: {
                         Text(option.rawValue)
                             .font(.subheadline.weight(.medium))
-                            .foregroundStyle(filter == option ? Color.white : Color.primary)
+                            .foregroundStyle(filter == option ? Ink.onAccent : Color.primary)
                             .padding(.horizontal, 16)
                             .padding(.vertical, 8)
                             .glassSurface(in: Capsule(),
-                                          tint: filter == option ? Color.accentColor : nil,
+                                          tint: filter == option ? Ink.accent : nil,
                                           interactive: true)
                     }
                     .buttonStyle(.plain)
@@ -207,10 +207,10 @@ struct BookCell: View {
         } else {
             Text("NEW")
                 .font(.caption2.weight(.bold))
-                .foregroundStyle(.white)
+                .foregroundStyle(Ink.onAccent)
                 .padding(.horizontal, 6)
                 .padding(.vertical, 2)
-                .background(Color.accentColor, in: Capsule())
+                .background(Ink.accent, in: Capsule())
         }
     }
 }

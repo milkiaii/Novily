@@ -30,8 +30,8 @@ struct CoverView: View {
                 }
                 .allowsHitTesting(false)
             }
-            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-            .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .clipShape(Rectangle())
+            .contentShape(Rectangle())
             .shadow(color: .black.opacity(0.25), radius: 6, y: 3)
     }
 }
@@ -52,7 +52,7 @@ struct ShelfItem: View {
                     .multilineTextAlignment(.leading)
                 if novel.readFraction > 0 {
                     ProgressView(value: novel.readFraction)
-                        .tint(.accentColor)
+                        .tint(Ink.accent)
                 }
             }
             .frame(width: 112)

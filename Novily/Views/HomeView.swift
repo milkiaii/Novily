@@ -4,6 +4,7 @@ import SwiftUI
 struct HomeView: View {
     @Query(sort: \Novel.addedAt, order: .reverse) private var novels: [Novel]
     @State private var showAdd = false
+    @State private var search = ""
 
     /// Novels you have opened, most recently read first.
     private var recents: [Novel] {
@@ -25,6 +26,28 @@ struct HomeView: View {
                             .glassCapsuleLabel(prominent: true)
                             .buttonStyle(.plain)
                     }
+                } else if !search.trimmingCharacters(in: .whitespaces).isEmpty {
+                    let hits = novels.filter {
+                        $0.title.localizedCaseInsensitiveContains(search) || $0.author.localizedCaseInsensitiveContains(search)
+                    }
+                    if hits.isEmpty {
+                        ContentUnavailableView.search(text: search)
+                    } else {
+                        List(hits) { novel in
+                            NavigationLink(value: novel) {
+                                HStack(spacing: 14) {
+                                    CoverView(data: novel.coverData, title: novel.title).frame(width: 48)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(novel.title).font(.body.weight(.medium)).lineLimit(2)
+                                        if !novel.author.isEmpty {
+                                            Text(novel.author).font(.caption).foregroundStyle(.secondary)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        .listStyle(.plain)
+                    }
                 } else {
                     ScrollView {
                         VStack(alignment: .leading, spacing: 28) {
@@ -44,6 +67,7 @@ struct HomeView: View {
                 }
             }
             .navigationTitle("Home")
+            .searchable(text: $search, prompt: "Search your books")
             .navigationDestination(for: Novel.self) { NovelDetailView(novel: $0) }
             .navigationDestination(for: Chapter.self) { ReaderView(chapter: $0) }
             .toolbar {

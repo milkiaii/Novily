@@ -13,6 +13,7 @@ struct RootView: View {
                 .tabItem { Label("More", systemImage: "ellipsis") }
         }
         .modifier(MinimizeTabBar())
+        .tint(Ink.accent)
         .preferredColorScheme(Appearance(rawValue: appearance)?.scheme)
     }
 }

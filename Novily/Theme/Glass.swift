@@ -10,6 +10,12 @@ private func makeGlass(tint: Color?, interactive: Bool) -> Glass {
 }
 #endif
 
+/// Black, gray and white: the accent is white in dark mode and black in light mode.
+enum Ink {
+    static let accent = Color(UIColor { $0.userInterfaceStyle == .dark ? .white : .black })
+    static let onAccent = Color(UIColor { $0.userInterfaceStyle == .dark ? .black : .white })
+}
+
 extension View {
     /// Liquid Glass on iOS 26 and later; frosted material on earlier versions.
     @ViewBuilder
@@ -39,10 +45,12 @@ extension View {
     func glassCapsuleLabel(prominent: Bool = false) -> some View {
         self
             .font(.body.weight(.semibold))
-            .foregroundStyle(prominent ? Color.white : Color.primary)
+            .foregroundStyle(prominent ? Ink.onAccent : Color.primary)
+            .lineLimit(1)
+            .minimumScaleFactor(0.75)
             .padding(.horizontal, 20)
             .padding(.vertical, 12)
-            .glassSurface(in: Capsule(), tint: prominent ? Color.accentColor : nil, interactive: true)
+            .glassSurface(in: Capsule(), tint: prominent ? Ink.accent : nil, interactive: true)
     }
 
     /// A round glass button background for an icon.

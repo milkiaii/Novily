@@ -11,16 +11,36 @@ struct NovelDetailView: View {
     @State private var message: String?
     @State private var coverRequest: CoverRequest?
     @State private var didScrollToCurrent = false
+    @State private var chapterSearch = ""
+
+    private static func digits(_ s: String) -> String {
+        let map: [Character: Character] = ["٠":"0","١":"1","٢":"2","٣":"3","٤":"4","٥":"5","٦":"6","٧":"7","٨":"8","٩":"9"]
+        return String(s.map { map[$0] ?? $0 })
+    }
+
+    /// A number matches that chapter's position or any number in its title; text matches the title.
+    private func filtered(_ all: [Chapter]) -> [Chapter] {
+        let q = Self.digits(chapterSearch.trimmingCharacters(in: .whitespaces))
+        guard !q.isEmpty else { return all }
+        if let n = Int(q) {
+            return all.filter { $0.index + 1 == n || Self.digits($0.title).contains(q) }
+        }
+        return all.filter { Self.digits($0.title).localizedCaseInsensitiveContains(q) }
+    }
 
     var body: some View {
-        let chapters = novel.sortedChapters
-        let resume = resumeChapter(in: chapters)
+        let allChapters = novel.sortedChapters
+        let chapters = filtered(allChapters)
+        let searching = !chapterSearch.trimmingCharacters(in: .whitespaces).isEmpty
+        let resume = resumeChapter(in: allChapters)
 
         ScrollViewReader { proxy in
             List {
-                header(chapters: chapters, resume: resume)
-                    .listRowSeparator(.hidden)
-                    .listRowBackground(Color.clear)
+                if !searching {
+                    header(chapters: allChapters, resume: resume)
+                        .listRowSeparator(.hidden)
+                        .listRowBackground(Color.clear)
+                }
 
                 Section {
                     ForEach(chapters) { chapter in
@@ -30,12 +50,13 @@ struct NovelDetailView: View {
                         }
                     }
                 } header: {
-                    Text("Chapters · \(chapters.count)")
+                    Text(searching ? "\(chapters.count) found" : "Chapters · \(chapters.count)")
                         .font(.headline)
                         .textCase(nil)
                 }
             }
             .listStyle(.plain)
+            .searchable(text: $chapterSearch, prompt: "Chapter number or name")
             .onAppear {
                 guard !didScrollToCurrent, novel.lastReadChapterURL != nil, let resume else { return }
                 didScrollToCurrent = true
@@ -110,12 +131,14 @@ struct NovelDetailView: View {
 
             HStack(spacing: 12) {
                 if let resume {
-                    NavigationLink(value: resume) {
-                        Label(novel.lastReadChapterURL == nil ? "Start reading" : "Continue",
-                              systemImage: "book.fill")
-                            .glassCapsuleLabel(prominent: true)
-                    }
-                    .buttonStyle(.plain)
+                    // The link sits invisibly on top so the list row shows no disclosure chevron.
+                    Label(novel.lastReadChapterURL == nil ? "Start" : "Continue",
+                          systemImage: "book.fill")
+                        .glassCapsuleLabel(prominent: true)
+                        .frame(maxWidth: .infinity)
+                        .overlay {
+                            NavigationLink(value: resume) { EmptyView() }.opacity(0)
+                        }
                 }
                 Menu {
                     Button("All remaining") { downloads.enqueue(chapters) }
@@ -124,6 +147,7 @@ struct NovelDetailView: View {
                 } label: {
                     Label("Download", systemImage: "arrow.down.circle")
                         .glassCapsuleLabel()
+                        .frame(maxWidth: .infinity)
                 }
             }
 
@@ -283,10 +307,10 @@ struct ChapterRow: View {
             if isCurrent {
                 Image(systemName: "bookmark.fill")
                     .font(.footnote)
-                    .foregroundStyle(Color.accentColor)
+                    .foregroundStyle(Ink.accent)
             }
             Text(chapter.title.isEmpty ? "Chapter \(chapter.index + 1)" : chapter.title)
-                .foregroundStyle(isCurrent ? Color.accentColor : (chapter.isRead ? Color.secondary : Color.primary))
+                .foregroundStyle(isCurrent ? Ink.accent : (chapter.isRead ? Color.secondary : Color.primary))
                 .lineLimit(2)
             Spacer()
             if downloads.isBusy(chapter) {

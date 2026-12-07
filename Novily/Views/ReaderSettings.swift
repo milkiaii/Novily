@@ -146,9 +146,9 @@ struct ReaderSettingsView: View {
                     VStack(spacing: 10) {
                         Text(t.rawValue)
                             .font(.body)
-                            .foregroundStyle(tab == t ? Color.accentColor : Color.primary)
+                            .foregroundStyle(tab == t ? Ink.accent : Color.primary)
                         Rectangle()
-                            .fill(tab == t ? Color.accentColor : Color.clear)
+                            .fill(tab == t ? Ink.accent : Color.clear)
                             .frame(height: 2)
                     }
                     .frame(maxWidth: .infinity)
@@ -179,7 +179,7 @@ struct ReaderSettingsView: View {
                             Spacer()
                             if fontRaw == f.rawValue {
                                 Image(systemName: "checkmark")
-                                    .foregroundStyle(Color.accentColor)
+                                    .foregroundStyle(Ink.accent)
                             }
                         }
                         .padding(.vertical, 12)
@@ -206,7 +206,7 @@ struct ReaderSettingsView: View {
                             .overlay(Circle().stroke(Color.gray.opacity(0.4), lineWidth: 1))
                             .overlay {
                                 if themeRaw == t.rawValue {
-                                    Circle().stroke(Color.accentColor, lineWidth: 3).padding(-4)
+                                    Circle().stroke(Ink.accent, lineWidth: 3).padding(-4)
                                 }
                             }
                     }
@@ -222,7 +222,7 @@ struct ReaderSettingsView: View {
                 HStack(spacing: 12) {
                     Image(systemName: followSystem ? "checkmark.square.fill" : "square")
                         .font(.title3)
-                        .foregroundStyle(followSystem ? Color.accentColor : Color.secondary)
+                        .foregroundStyle(followSystem ? Ink.accent : Color.secondary)
                     Text("Update Page Using System Theme")
                         .font(.subheadline)
                         .foregroundStyle(Color.primary)

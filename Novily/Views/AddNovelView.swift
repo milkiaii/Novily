@@ -11,53 +11,82 @@ struct AddNovelView: View {
     @State private var isLoading = false
     @State private var errorMessage: String?
 
+    private var isEmpty: Bool { urlText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+
     var body: some View {
         NavigationStack {
-            Form {
-                Section {
-                    TextField("https://…", text: $urlText)
-                        .keyboardType(.URL)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                    Button("Paste from clipboard") {
-                        if let s = UIPasteboard.general.string { urlText = s }
-                    }
-                } header: {
-                    Text("Novel or chapter link")
-                } footer: {
-                    Text("Paste the novel's page, or any chapter. Novily finds the chapter list, cover and description automatically.")
-                }
+            ScrollView {
+                VStack(spacing: 22) {
+                    Image(systemName: "books.vertical.fill")
+                        .font(.system(size: 44))
+                        .foregroundStyle(.secondary)
+                        .padding(.top, 20)
 
-                Section {
+                    VStack(spacing: 6) {
+                        Text("Add a novel").font(.title2.weight(.bold))
+                        Text("Paste the link to a novel or any of its chapters. Novily finds the chapters, cover and description for you.")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+                    }
+
+                    HStack(spacing: 10) {
+                        Image(systemName: "link").foregroundStyle(.secondary)
+                        TextField("https://…", text: $urlText)
+                            .keyboardType(.URL)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                        Button {
+                            if let s = UIPasteboard.general.string { urlText = s }
+                        } label: {
+                            Image(systemName: "doc.on.clipboard")
+                                .frame(width: 36, height: 36)
+                                .glassSurface(in: Circle(), interactive: true)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Paste from clipboard")
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 10)
+                    .glassSurface(in: Capsule())
+
                     Button {
                         Task { await add() }
                     } label: {
-                        HStack {
-                            Text("Add to library")
-                            Spacer()
-                            if isLoading { ProgressView() }
+                        HStack(spacing: 10) {
+                            if isLoading { ProgressView().tint(Ink.onAccent) }
+                            Text(isLoading ? "Working…" : "Add to library")
                         }
+                        .frame(maxWidth: .infinity)
+                        .glassCapsuleLabel(prominent: true)
                     }
-                    .disabled(isLoading || urlText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .buttonStyle(.plain)
+                    .disabled(isLoading || isEmpty)
+                    .opacity(isLoading || isEmpty ? 0.5 : 1)
 
                     if !status.isEmpty {
                         Text(status).font(.footnote).foregroundStyle(.secondary)
                     }
                     if let errorMessage {
-                        Text(errorMessage).font(.footnote).foregroundStyle(.red)
+                        Text(errorMessage)
+                            .font(.footnote)
+                            .foregroundStyle(.red)
+                            .multilineTextAlignment(.center)
                     }
-                }
 
-                Section {
                     Button {
                         Task { await copyReport() }
                     } label: {
-                        Label("Copy page report", systemImage: "doc.on.clipboard")
+                        Label("Copy page report", systemImage: "stethoscope")
+                            .font(.footnote)
                     }
-                    .disabled(isLoading || urlText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                } footer: {
-                    Text("For troubleshooting: copies a description of the page's structure. Paste it to Claude if a site doesn't load properly.")
+                    .buttonStyle(.plain)
+                    .foregroundStyle(.secondary)
+                    .disabled(isLoading || isEmpty)
+                    .padding(.top, 8)
                 }
+                .padding(.horizontal, 20)
+                .padding(.bottom, 30)
             }
             .navigationTitle("Add Novel")
             .navigationBarTitleDisplayMode(.inline)
