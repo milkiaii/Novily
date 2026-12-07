@@ -69,11 +69,8 @@ enum ChapterParser {
         var sawWatermark = false
         var paragraphs: [String] = []
         for line in lines {
-            var text = line
-            if TextCleaner.isWatermark(text) {
-                sawWatermark = true
-                text = TextCleaner.clean(text)
-            }
+            let text = TextCleaner.clean(line)
+            if text != line { sawWatermark = true }
             if !text.isEmpty && !isJunk(text) { paragraphs.append(text) }
         }
         return ChapterContent(title: title, paragraphs: paragraphs, nextURL: next, sawWatermark: sawWatermark)

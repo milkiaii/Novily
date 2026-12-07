@@ -33,6 +33,10 @@ enum HostPolicy {
 
     static func needsWebView(_ host: String) -> Bool { has(host, webViewKey) }
     static func markNeedsWebView(_ host: String) { add(host, webViewKey) }
+    static func clearNeedsWebView(_ host: String) {
+        let hosts = (UserDefaults.standard.stringArray(forKey: webViewKey) ?? []).filter { $0 != host }
+        UserDefaults.standard.set(hosts, forKey: webViewKey)
+    }
 
     /// Sites that hide junk in the page source, so chapters must be read from the rendered page.
     static func needsRendering(_ host: String) -> Bool { has(host, renderKey) }
@@ -50,6 +54,18 @@ enum HostPolicy {
     }
 }
 
+/// Remembers which refused sites have already been retried with a plain request in this app launch.
+private enum ProbeState {
+    private static let lock = NSLock()
+    private static var hosts = Set<String>()
+
+    static func shouldProbe(_ host: String) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return hosts.insert(host).inserted
+    }
+}
+
 enum PageLoader {
     static let userAgent = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"
 
@@ -61,10 +77,16 @@ enum PageLoader {
                      markHidden: Bool = false) async throws -> LoadedPage {
         let host = (url.host ?? "").lowercased()
 
-        if !forceWebView && !expand && !HostPolicy.needsWebView(host) {
+        // Plain requests are far faster. A site that refused them earlier is retried once per app launch,
+        // since passing its check in the browser view usually makes plain requests work again.
+        let flagged = HostPolicy.needsWebView(host)
+        if !forceWebView && !expand && (!flagged || ProbeState.shouldProbe(host)) {
             do {
                 let page = try await loadWithURLSession(url)
-                if !looksBlocked(page.html) { return page }
+                if !looksBlocked(page.html) {
+                    if flagged { HostPolicy.clearNeedsWebView(host) }
+                    return page
+                }
                 HostPolicy.markNeedsWebView(host)
             } catch ScrapeError.blocked {
                 HostPolicy.markNeedsWebView(host)
@@ -161,7 +183,14 @@ enum WebViewLoader {
     /// Returns "pageHeight:linkCount".
     private static let sweepScript = #"""
     (function (y) {
-      var more = /(show more|load more|more chapters|view all|see all|show all|all chapters|عرض المزيد|تحميل المزيد|المزيد|عرض الكل|كل الفصول|جميع الفصول)/i;
+      // Remember every link seen so far: lazy lists may drop earlier sections as you scroll on.
+      var store = window.__nvLinks = window.__nvLinks || {};
+      document.querySelectorAll('a[href]').forEach(function (a) {
+        var t = (a.textContent || '').replace(/\s+/g, ' ').trim();
+        var list = store[a.href] = store[a.href] || [];
+        if (t && list.length < 3 && list.indexOf(t) < 0) list.push(t);
+      });
+      var more =/(show more|load more|more chapters|view all|see all|show all|all chapters|عرض المزيد|تحميل المزيد|المزيد|عرض الكل|كل الفصول|جميع الفصول)/i;
       var tab = /^\s*(chapters|chapter list|الفصول|قائمة الفصول|عرض قائمة الفصول)\s*$/i;
       function visible(el) {
         var r = el.getBoundingClientRect();
@@ -258,7 +287,8 @@ enum WebViewLoader {
                 _ = try? await view.evaluateJavaScript(WebViewLoader.hiddenScript)
             }
 
-            let html = try await currentHTML()
+            var html = try await currentHTML()
+            if expand { html += await collectedLinksHTML() }
             return LoadedPage(html: html, url: view.url ?? url, usedWebView: true)
         }
 
@@ -292,6 +322,37 @@ enum WebViewLoader {
                 }
                 lastLinks = links
             }
+
+            // One last pass at the bottom so links that just loaded are remembered too.
+            let last = WebViewLoader.sweepScript.replacingOccurrences(of: "__Y__", with: String(Int(y)))
+            _ = try? await webView.evaluateJavaScript(last)
+        }
+
+        /// Every link the sweep saw, as HTML anchors to append to the page before parsing.
+        private func collectedLinksHTML() async -> String {
+            guard let webView,
+                  let value = try? await webView.evaluateJavaScript("JSON.stringify(window.__nvLinks || {})"),
+                  let json = value as? String,
+                  let data = json.data(using: .utf8),
+                  let links = try? JSONSerialization.jsonObject(with: data) as? [String: [String]] else { return "" }
+
+            let host = webView.url?.host?.lowercased()
+            func escape(_ s: String) -> String {
+                s.replacingOccurrences(of: "&", with: "&amp;")
+                    .replacingOccurrences(of: "<", with: "&lt;")
+                    .replacingOccurrences(of: ">", with: "&gt;")
+                    .replacingOccurrences(of: "\"", with: "&quot;")
+            }
+            var html = "<div id=\"nv-collected\">"
+            for (href, texts) in links {
+                guard let u = URL(string: href), u.host?.lowercased() == host else { continue }
+                if texts.isEmpty {
+                    html += "<a href=\"\(escape(href))\"></a>"
+                } else {
+                    for t in texts { html += "<a href=\"\(escape(href))\">\(escape(t))</a>" }
+                }
+            }
+            return html + "</div>"
         }
 
         private func settle(expand: Bool) async throws {

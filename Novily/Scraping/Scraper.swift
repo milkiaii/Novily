@@ -7,8 +7,24 @@ enum Scraper {
     static func fetchNovel(from url: URL,
                            progress: @escaping @MainActor (String) -> Void) async throws -> NovelInfo {
         await progress("Loading page…")
+
+        // The plain page often lists every chapter, while the scrolled/rendered page can hide some.
+        // Read both and keep everything either of them shows.
+        let host = (url.host ?? "").lowercased()
+        var plain: LoadedPage?
+        if !HostPolicy.needsWebView(host),
+           let page = try? await PageLoader.loadWithURLSession(url),
+           !PageLoader.looksBlocked(page.html) {
+            plain = page
+        }
+
         let first = try await PageLoader.load(url, expand: true)
-        let info = try await novelInfo(from: first, progress: progress)
+        var info = try await novelInfo(from: first, progress: progress)
+        if let plain {
+            let plainChapters = NovelParser.chapters(html: plain.html, url: plain.url)
+            let merged = NovelParser.orderLinks(unique(info.chapters + plainChapters))
+            if merged.count > info.chapters.count { info.chapters = merged }
+        }
         if info.chapters.count >= 5 { return info }
 
         // Probably a chapter page: find a list that contains it.

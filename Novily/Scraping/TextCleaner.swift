@@ -1,21 +1,32 @@
 import Foundation
 
-/// Removes anti-scraping text that some sites hide inside chapters (invisible in a browser,
-/// but present in the page source): "this app steals from our site" notices, random tokens, etc.
+/// Removes junk that some sites put inside chapters: hidden anti-scraping paragraphs
+/// ("this app steals from our site" notices, random tokens) and app-store promo lines.
 enum TextCleaner {
-    private static let phrases = ["فضاء الروايات", "يسرق من موقع", "هذا التطبيق يسرق"]
+    // Matched against normalized text (no stretching, vowel marks, or hamza variants).
+    private static let watermarkPhrases = [
+        "فضاء الروايات", "يسرق من موقع", "هذا التطبيق يسرق", "انطوت الصفحة على اثرها"
+    ]
+    private static let promoPattern =
+        "((غوغل|جوجل|google)\\s*(بلاي|play))|حمله من هنا|حمل التطبيق|روايات من تطبيق واحد"
 
     // A 8-16 character hex token mixing digits and letters, like "39bd2b4b4c".
     private static let tokenPattern =
         "(?<![0-9A-Za-z])(?=[0-9a-f]*[0-9])(?=[0-9a-f]*[a-f])[0-9a-f]{8,16}(?![0-9A-Za-z])"
 
-    /// Arabic text without stretching (tatweel) and vowel marks, for matching.
+    /// Arabic text without stretching (tatweel) and vowel marks, with أ إ آ unified to ا.
     private static func normalize(_ s: String) -> String {
-        let kept = s.unicodeScalars.filter { scalar in
+        var out = String.UnicodeScalarView()
+        for scalar in s.unicodeScalars {
             let v = scalar.value
-            return v != 0x0640 && v != 0x0670 && !(0x064B...0x065F).contains(v)
+            if v == 0x0640 || v == 0x0670 || (0x064B...0x065F).contains(v) { continue }
+            if v == 0x0623 || v == 0x0625 || v == 0x0622 {
+                out.append(Unicode.Scalar(UInt32(0x0627))!)
+                continue
+            }
+            out.append(scalar)
         }
-        return String(String.UnicodeScalarView(kept))
+        return String(out)
     }
 
     static func isWatermark(_ s: String) -> Bool {
@@ -25,19 +36,29 @@ enum TextCleaner {
             if tatweel >= 3 { return true }
         }
         let n = normalize(s)
-        if phrases.contains(where: { n.contains($0) }) { return true }
+        if watermarkPhrases.contains(where: { n.contains($0) }) { return true }
         return n.range(of: tokenPattern, options: .regularExpression) != nil
     }
 
-    /// Drops watermark sentences from a paragraph, keeping the real text around them.
+    static func isPromo(_ s: String) -> Bool {
+        normalize(s).range(of: promoPattern, options: [.regularExpression, .caseInsensitive]) != nil
+    }
+
+    /// Returns the paragraph without injected text, or "" when nothing worth keeping is left.
     static func clean(_ text: String) -> String {
+        if isPromo(text) { return "" }
         guard isWatermark(text) else { return text }
+
         var kept: [String] = []
         text.enumerateSubstrings(in: text.startIndex..<text.endIndex, options: .bySentences) { sentence, _, _, _ in
             if let sentence, !isWatermark(sentence) {
                 kept.append(sentence.trimmingCharacters(in: .whitespacesAndNewlines))
             }
         }
-        return kept.filter { !$0.isEmpty }.joined(separator: " ")
+        let remainder = kept.filter { !$0.isEmpty }
+
+        // A short sentence left over is the lead-in of the injected paragraph ("انطوت الصفحة على أثرها.").
+        if remainder.count <= 1 && remainder.joined().count < 70 { return "" }
+        return remainder.joined(separator: " ")
     }
 }

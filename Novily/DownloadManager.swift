@@ -23,7 +23,9 @@ final class DownloadManager {
 
     private var queue: [Job] = []
     private var worker: Task<Void, Never>?
-    private let batchSize = 2
+    private var stopRequested = false
+    private var unsaved = 0
+    private let maxConcurrent = 5
 
     var isRunning: Bool { worker != nil }
 
@@ -67,57 +69,81 @@ final class DownloadManager {
         queue.removeAll { $0.novelURL == novelURL }
     }
 
+    // MARK: - Worker pool
+
     private func startWorkerIfNeeded() {
         guard worker == nil else { return }
+        stopRequested = false
         worker = Task { [weak self] in
             await self?.run()
         }
     }
 
+    /// Several workers pull chapters from the queue at once; each starts its next chapter the
+    /// moment it finishes one, so nothing waits for a slow neighbor.
     private func run() async {
-        while !queue.isEmpty {
-            let batch = Array(queue.prefix(batchSize))
-            queue.removeFirst(batch.count)
-            for job in batch {
-                queuedURLs.remove(job.url)
-                inFlight.insert(job.url)
-            }
-
-            let results = await Self.fetchAll(batch.map { $0.url })
-
-            var blocked = false
-            for job in batch {
-                inFlight.remove(job.url)
-                guard let chapter = chapter(for: job.id) else {
-                    // Deleted while downloading.
-                    total = max(total - 1, 0)
-                    continue
-                }
-                switch results[job.url] {
-                case .success(let content)?:
-                    chapter.content = content.paragraphs.joined(separator: "\n")
-                    if chapter.title.isEmpty { chapter.title = content.title }
-                    done += 1
-                case .failure(let error)?:
-                    failed += 1
-                    lastError = error.localizedDescription
-                    if (error as? ScrapeError) == .blocked { blocked = true }
-                case nil:
-                    failed += 1
+        repeat {
+            await withTaskGroup(of: Void.self) { group in
+                for _ in 0..<maxConcurrent {
+                    group.addTask { [weak self] in
+                        await self?.workerLoop()
+                    }
                 }
             }
-            try? context?.save()
+        } while !queue.isEmpty && !stopRequested
 
-            if blocked {
-                // Don't hammer a site that is refusing us; the person can retry after verifying.
-                for job in queue { queuedURLs.remove(job.url) }
-                queue.removeAll()
-                lastError = "The site's bot protection blocked the download. Open a chapter in the reader, finish the check, then download again."
-                break
-            }
-            try? await Task.sleep(nanoseconds: 500_000_000)
-        }
+        try? context?.save()
+        unsaved = 0
         worker = nil
+    }
+
+    private func workerLoop() async {
+        while !stopRequested, let job = takeNext() {
+            let result = await Self.fetch(job.url)
+            apply(job, result)
+        }
+    }
+
+    private func takeNext() -> Job? {
+        guard !queue.isEmpty else { return nil }
+        let job = queue.removeFirst()
+        queuedURLs.remove(job.url)
+        inFlight.insert(job.url)
+        return job
+    }
+
+    private func apply(_ job: Job, _ result: Result<ChapterContent, Error>) {
+        inFlight.remove(job.url)
+        guard let chapter = chapter(for: job.id) else {
+            // Deleted while downloading.
+            total = max(total - 1, 0)
+            return
+        }
+
+        switch result {
+        case .success(let content):
+            chapter.content = content.paragraphs.joined(separator: "\n")
+            if chapter.title.isEmpty { chapter.title = content.title }
+            done += 1
+        case .failure(let error):
+            failed += 1
+            lastError = error.localizedDescription
+            if (error as? ScrapeError) == .blocked { stopBecauseBlocked() }
+        }
+
+        unsaved += 1
+        if unsaved >= 5 {
+            try? context?.save()
+            unsaved = 0
+        }
+    }
+
+    /// Don't hammer a site that is refusing us; the person can retry after verifying.
+    private func stopBecauseBlocked() {
+        stopRequested = true
+        for job in queue { queuedURLs.remove(job.url) }
+        queue.removeAll()
+        lastError = "The site's bot protection blocked the download. Open a chapter in the reader, finish the check, then download again."
     }
 
     private func chapter(for id: PersistentIdentifier) -> Chapter? {
@@ -127,23 +153,12 @@ final class DownloadManager {
         return try? context.fetch(descriptor).first
     }
 
-    private nonisolated static func fetchAll(_ urls: [String]) async -> [String: Result<ChapterContent, Error>] {
-        await withTaskGroup(of: (String, Result<ChapterContent, Error>).self) { group in
-            for urlString in urls {
-                group.addTask {
-                    guard let url = URL(string: urlString) else {
-                        return (urlString, .failure(ScrapeError.badURL))
-                    }
-                    do {
-                        return (urlString, .success(try await Scraper.fetchChapter(url: url)))
-                    } catch {
-                        return (urlString, .failure(error))
-                    }
-                }
-            }
-            var out: [String: Result<ChapterContent, Error>] = [:]
-            for await (key, result) in group { out[key] = result }
-            return out
+    private nonisolated static func fetch(_ urlString: String) async -> Result<ChapterContent, Error> {
+        guard let url = URL(string: urlString) else { return .failure(ScrapeError.badURL) }
+        do {
+            return .success(try await Scraper.fetchChapter(url: url))
+        } catch {
+            return .failure(error)
         }
     }
 }
