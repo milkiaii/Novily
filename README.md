@@ -1,12 +1,8 @@
-<p align="center">
-  <img src="docs/icon.png" width="128" alt="Novily icon">
-</p>
+# Novily
 
-<h1 align="center">Novily</h1>
+<img src="docs/icon.png" alt="Novily icon" width="100%">
 
-<p align="center">
-  Download web light novels and read them offline on iPhone, with no ads or popups.
-</p>
+Download web light novels and read them offline on iPhone, with no ads or popups.
 
 ## Features
 
