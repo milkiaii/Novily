@@ -5,7 +5,6 @@ import SwiftUI
 struct NovilyApp: App {
     let container: ModelContainer
     @State private var downloads: DownloadManager
-    @AppStorage("appearance") private var appearance = Appearance.system.rawValue
 
     init() {
         let c = try! ModelContainer(for: Novel.self, Chapter.self)
@@ -17,9 +16,8 @@ struct NovilyApp: App {
 
     var body: some Scene {
         WindowGroup {
-            LibraryView()
+            RootView()
                 .environment(downloads)
-                .preferredColorScheme(Appearance(rawValue: appearance)?.scheme)
         }
         .modelContainer(container)
     }

@@ -12,6 +12,7 @@ final class Novel {
     @Attribute(.externalStorage) var coverData: Data?
     var addedAt: Date
     var lastReadChapterURL: String?
+    var lastReadAt: Date?
 
     @Relationship(deleteRule: .cascade, inverse: \Chapter.novel)
     var chapters: [Chapter] = []
@@ -37,6 +38,18 @@ final class Novel {
 
     var downloadedCount: Int {
         chapters.filter { $0.content != nil }.count
+    }
+
+    /// The chapter you opened last, if any.
+    var lastReadChapter: Chapter? {
+        guard let url = lastReadChapterURL else { return nil }
+        return chapters.first { $0.url == url }
+    }
+
+    /// How far through the novel the last opened chapter is, 0...1.
+    var readFraction: Double {
+        guard !chapters.isEmpty, let chapter = lastReadChapter else { return 0 }
+        return min(Double(chapter.index + 1) / Double(chapters.count), 1)
     }
 }
 

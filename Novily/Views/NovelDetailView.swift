@@ -9,70 +9,51 @@ struct NovelDetailView: View {
     @State private var expandSynopsis = false
     @State private var isRefreshing = false
     @State private var message: String?
+    @State private var coverRequest: CoverRequest?
+    @State private var didScrollToCurrent = false
 
     var body: some View {
         let chapters = novel.sortedChapters
+        let resume = resumeChapter(in: chapters)
 
-        List {
-            Section {
-                header
-            }
+        ScrollViewReader { proxy in
+            List {
+                header(chapters: chapters, resume: resume)
+                    .listRowSeparator(.hidden)
+                    .listRowBackground(Color.clear)
 
-            Section {
-                if let resume = resumeChapter(in: chapters) {
-                    NavigationLink(value: resume) {
-                        Label(novel.lastReadChapterURL == nil ? "Start reading" : "Continue reading",
-                              systemImage: "book.fill")
-                    }
-                }
-                Menu {
-                    Button("All remaining") {
-                        downloads.enqueue(chapters)
-                    }
-                    Button("Next 10 unread") {
-                        downloads.enqueue(nextUnread(10, in: chapters))
-                    }
-                    Button("Next 50 unread") {
-                        downloads.enqueue(nextUnread(50, in: chapters))
-                    }
-                } label: {
-                    Label("Download chapters", systemImage: "arrow.down.circle")
-                }
-                if downloads.isRunning {
-                    VStack(alignment: .leading, spacing: 6) {
-                        ProgressView(value: Double(downloads.done + downloads.failed),
-                                     total: Double(max(downloads.total, 1)))
-                        HStack {
-                            Text("Downloading \(downloads.done + downloads.failed)/\(downloads.total)")
-                                .font(.footnote)
-                                .foregroundStyle(.secondary)
-                            Spacer()
-                            Button("Cancel", role: .destructive) { downloads.cancel() }
-                                .font(.footnote)
-                                .buttonStyle(.borderless)
+                Section {
+                    ForEach(chapters) { chapter in
+                        NavigationLink(value: chapter) {
+                            ChapterRow(chapter: chapter,
+                                       isCurrent: chapter.url == novel.lastReadChapterURL)
                         }
                     }
-                } else if downloads.failed > 0 {
-                    Text("\(downloads.failed) chapter(s) failed. \(downloads.lastError ?? "")")
-                        .font(.footnote)
-                        .foregroundStyle(.red)
+                } header: {
+                    Text("Chapters · \(chapters.count)")
+                        .font(.headline)
+                        .textCase(nil)
                 }
             }
-
-            Section("Chapters (\(chapters.count))") {
-                ForEach(chapters) { chapter in
-                    NavigationLink(value: chapter) {
-                        ChapterRow(chapter: chapter)
-                    }
+            .listStyle(.plain)
+            .onAppear {
+                guard !didScrollToCurrent, novel.lastReadChapterURL != nil, let resume else { return }
+                didScrollToCurrent = true
+                DispatchQueue.main.async {
+                    proxy.scrollTo(resume.id, anchor: .center)
                 }
             }
         }
         .navigationTitle(novel.title)
         .navigationBarTitleDisplayMode(.inline)
-        .navigationDestination(for: Chapter.self) { ReaderView(chapter: $0) }
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 Menu {
+                    Button {
+                        coverRequest = CoverRequest(novel: novel)
+                    } label: {
+                        Label("Change cover", systemImage: "photo")
+                    }
                     Button {
                         Task { await refresh(replace: false) }
                     } label: {
@@ -100,6 +81,7 @@ struct NovelDetailView: View {
                 }
             }
         }
+        .coverPicker(request: $coverRequest)
         .alert("Update", isPresented: Binding(get: { message != nil },
                                               set: { if !$0 { message = nil } })) {
             Button("OK", role: .cancel) {}
@@ -108,26 +90,96 @@ struct NovelDetailView: View {
         }
     }
 
-    private var header: some View {
-        HStack(alignment: .top, spacing: 14) {
+    // MARK: - Header
+
+    @ViewBuilder
+    private func header(chapters: [Chapter], resume: Chapter?) -> some View {
+        VStack(spacing: 14) {
             CoverView(data: novel.coverData, title: novel.title)
-                .frame(width: 100)
-            VStack(alignment: .leading, spacing: 6) {
-                Text(novel.title).font(.headline)
-                if !novel.author.isEmpty {
-                    Text(novel.author).font(.subheadline).foregroundStyle(.secondary)
+                .frame(width: 150)
+                .padding(.top, 8)
+
+            Text(novel.title)
+                .font(.title2.weight(.bold))
+                .multilineTextAlignment(.center)
+            if !novel.author.isEmpty {
+                Text(novel.author)
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+            }
+
+            HStack(spacing: 12) {
+                if let resume {
+                    NavigationLink(value: resume) {
+                        Label(novel.lastReadChapterURL == nil ? "Start reading" : "Continue",
+                              systemImage: "book.fill")
+                            .glassCapsuleLabel(prominent: true)
+                    }
+                    .buttonStyle(.plain)
                 }
-                if !novel.synopsis.isEmpty {
-                    Text(novel.synopsis)
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(expandSynopsis ? nil : 5)
-                        .onTapGesture { withAnimation { expandSynopsis.toggle() } }
+                Menu {
+                    Button("All remaining") { downloads.enqueue(chapters) }
+                    Button("Next 10 unread") { downloads.enqueue(nextUnread(10, in: chapters)) }
+                    Button("Next 50 unread") { downloads.enqueue(nextUnread(50, in: chapters)) }
+                } label: {
+                    Label("Download", systemImage: "arrow.down.circle")
+                        .glassCapsuleLabel()
                 }
             }
+
+            if novel.readFraction > 0 {
+                VStack(spacing: 4) {
+                    ProgressView(value: novel.readFraction)
+                    Text("\(Int((novel.readFraction * 100).rounded()))% read · \(novel.downloadedCount) of \(chapters.count) downloaded")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.horizontal, 24)
+            } else {
+                Text("\(novel.downloadedCount) of \(chapters.count) downloaded")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            downloadStatus
+
+            if !novel.synopsis.isEmpty {
+                Text(novel.synopsis)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(expandSynopsis ? nil : 4)
+                    .multilineTextAlignment(.leading)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .onTapGesture { withAnimation { expandSynopsis.toggle() } }
+            }
         }
-        .padding(.vertical, 4)
+        .frame(maxWidth: .infinity)
     }
+
+    @ViewBuilder
+    private var downloadStatus: some View {
+        if downloads.isRunning {
+            VStack(alignment: .leading, spacing: 6) {
+                ProgressView(value: Double(downloads.done + downloads.failed),
+                             total: Double(max(downloads.total, 1)))
+                HStack {
+                    Text("Downloading \(downloads.done + downloads.failed) of \(downloads.total)")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Cancel", role: .destructive) { downloads.cancel() }
+                        .font(.footnote)
+                        .buttonStyle(.borderless)
+                }
+            }
+        } else if downloads.failed > 0 {
+            Text("\(downloads.failed) chapter(s) failed. \(downloads.lastError ?? "")")
+                .font(.footnote)
+                .foregroundStyle(.red)
+        }
+    }
+
+    // MARK: - Helpers
 
     private func resumeChapter(in chapters: [Chapter]) -> Chapter? {
         if let url = novel.lastReadChapterURL, let c = chapters.first(where: { $0.url == url }) {
@@ -216,6 +268,7 @@ struct NovelDetailView: View {
 struct ChapterRow: View {
     @Environment(DownloadManager.self) private var downloads
     let chapter: Chapter
+    var isCurrent = false
 
     var body: some View {
         if chapter.isDeleted || chapter.modelContext == nil {
@@ -226,9 +279,14 @@ struct ChapterRow: View {
     }
 
     private var row: some View {
-        HStack {
+        HStack(spacing: 10) {
+            if isCurrent {
+                Image(systemName: "bookmark.fill")
+                    .font(.footnote)
+                    .foregroundStyle(Color.accentColor)
+            }
             Text(chapter.title.isEmpty ? "Chapter \(chapter.index + 1)" : chapter.title)
-                .foregroundStyle(chapter.isRead ? .secondary : .primary)
+                .foregroundStyle(isCurrent ? Color.accentColor : (chapter.isRead ? Color.secondary : Color.primary))
                 .lineLimit(2)
             Spacer()
             if downloads.isBusy(chapter) {
