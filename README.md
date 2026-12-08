@@ -10,10 +10,9 @@ Download web light novels and read them offline on iPhone, with no ads or popups
 
 - **Add from a link:** paste a novel's page or any chapter. Novily finds the cover, title, description and full chapter list.
 - **Kindle-style reader:**
-- **Fonts: Publisher Default, New York, Georgia, Palatino, Charter, Iowan Old Style, plus Arabic fonts (Geeza Pro, Damascus, Al Nile).
-- **Page colours: White, Cream, Green and Black, with an option to follow the system theme.
-- **Layout: adjustable text size, margins and line spacing. Right-to-left text is detected automatically.
-- **Chapter slider and previous/next controls.
+- **Fonts:** Publisher Default, New York, Georgia, Palatino, Charter, Iowan Old Style, plus Arabic fonts (Geeza Pro, Damascus, Al Nile).
+- **Page colours:** White, Cream, Green and Black, with an option to follow the system theme.
+- **Layout:** adjustable text size, margins and line spacing. Right-to-left text is detected automatically.
 - **Continue reading:** Home shows the book you were last reading and jumps back to your chapter.
 - **Library:** cover grid with search, filters (All, Downloaded, Unread) and sorting.
 - **Search:** find books from Home, and find chapters inside a book by number or name.
